@@ -11,6 +11,7 @@ import { registerSettingsRoutes } from './settings.js';
 import { registerAssetRoutes } from './assets.js';
 import { registerWatchlistRoutes } from './watchlist.js';
 import { registerAdviceRoutes } from './advice.js';
+import { registerCrisisRoutes } from './crisis.js';
 import { registerIpoRoutes } from './ipo.js';
 import { registerOptionRoutes } from './options.js';
 import { registerDashboardRoutes } from './dashboard.js';
@@ -32,6 +33,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   await registerAssetRoutes(app);
   await registerWatchlistRoutes(app);
   await registerAdviceRoutes(app);
+  // 经济危机预测：确定性指标快照 + AI 评估历史（SSE 入口在 routes/agent.ts，与其它流水线同构）。
+  await registerCrisisRoutes(app);
   // 新股打新：发行期数据（A股/港股/美股）+ 申购登记 + 中签入账。
   await registerIpoRoutes(app);
   // 期权卖权：期权链/候选、卖权建议确认、在手合约、到期结算。

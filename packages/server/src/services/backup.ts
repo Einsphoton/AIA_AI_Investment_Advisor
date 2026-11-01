@@ -33,6 +33,7 @@ import type { ExportBundle, Repo, SettingsPatch } from '../types/repo.js';
 import type {
   AdviceRow,
   AssetRow,
+  CrisisAssessmentRow,
   IpoOfferRow,
   IpoSubscriptionRow,
   OptionContractRow,
@@ -44,6 +45,7 @@ import type {
 } from '../types/models.js';
 import { maskApiKey, maskDataSourceConfig, nowIso, round4, safeMessage, settingsPatch, toNumber } from '../db/util.js';
 import { toAdviceItem, toAssetSummary, toRunSummary, toTransaction, toWatchItem } from './portfolio.js';
+import { crisisAssessmentRowFromPayload, toCrisisAssessment } from './crisis-store.js';
 import {
   toIpoOffer,
   toIpoOfferRow,
@@ -90,6 +92,9 @@ export function buildBackupPayload(
       optionPositionFromRow(row, bundle.optionSettlements.find((settlement) => settlement.contractId === row.id) ?? null),
     ),
     optionSettlements: bundle.optionSettlements.map(optionSettlementFromRow),
+    // 经济危机：历史评估（正文 + 冻结快照）整体往返；线上结构不含 score/regime，
+    // 两者从快照取，恢复后的趋势与快照保持同一口径。
+    crisisAssessments: bundle.crisisAssessments.map(toCrisisAssessment),
   };
 
   try {
@@ -229,6 +234,7 @@ export function validateBackupPayload(input: unknown): BackupPayload {
     'ipoSubscriptions',
     'optionContracts',
     'optionSettlements',
+    'crisisAssessments',
   ] as const) {
     if (raw[key] !== undefined && !Array.isArray(raw[key])) {
       throw badRequest(`备份数据无效：${key} 应为数组`);
@@ -254,6 +260,10 @@ export function validateBackupPayload(input: unknown): BackupPayload {
       : undefined,
     optionSettlements: Array.isArray(raw.optionSettlements)
       ? (raw.optionSettlements as BackupPayload['optionSettlements'])
+      : undefined,
+    // 老备份没有危机评估（2026-10 新增）：保持 undefined，导入端按空数组处理。
+    crisisAssessments: Array.isArray(raw.crisisAssessments)
+      ? (raw.crisisAssessments as BackupPayload['crisisAssessments'])
       : undefined,
     runs: Array.isArray(raw.runs) ? (raw.runs as BackupPayload['runs']) : undefined,
     settings: isRecord(raw.settings) ? (raw.settings as BackupPayload['settings']) : undefined,
@@ -514,7 +524,26 @@ export function toExportBundle(payload: BackupPayload, fallbackUpdatedAt = nowIs
     });
   }
 
-  return { assets, transactions, watchlist, advice, ipoOffers, ipoSubscriptions, optionContracts, optionSettlements };
+  /* 经济危机：线上结构 → 库行。线上没有顶层 score/regime（从冻结快照取），
+   映射见 `services/crisis-store.ts`；结构不可修复的条目由 repo 计入 skipped。 */
+  const crisisAssessments: CrisisAssessmentRow[] = [];
+  for (const item of payload.crisisAssessments ?? []) {
+    const row = crisisAssessmentRowFromPayload(item, fallbackUpdatedAt);
+    if (!row) continue;
+    crisisAssessments.push(row);
+  }
+
+  return {
+    assets,
+    transactions,
+    watchlist,
+    advice,
+    ipoOffers,
+    ipoSubscriptions,
+    optionContracts,
+    optionSettlements,
+    crisisAssessments,
+  };
 }
 
 export function importBackupPayload(repo: Repo, input: unknown, mode: ImportMode = 'merge'): ImportResult {

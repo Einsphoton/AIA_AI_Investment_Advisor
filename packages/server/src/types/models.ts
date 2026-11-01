@@ -13,6 +13,10 @@ import type {
   AgentRunStatus,
   ChatRole,
   Creator,
+  CrisisMeasure,
+  CrisisRegime,
+  CrisisScenario,
+  CrisisSnapshot,
   InstrumentType,
   IpoAdviceVerdict,
   IpoMarketStatus,
@@ -423,6 +427,56 @@ export interface NewIpoSubscription {
   transactionId?: string | null;
   note?: string;
   createdAt?: string;
+}
+
+/* ─────────────────────── 经济危机预测：评估行结构 ────────────────────────── */
+
+/**
+ * `crisis_assessments` 的一行（一次完整的危机预测评估）。
+ *
+ * 设计要点：评估是**历史事实**，不覆盖写 —— 每次 AI 分析新增一行，界面按时间回看，
+ * 风险分趋势也由此计算。`snapshot` 冻结写作时的确定性指标读数，因此复盘时看到的是
+ * 「当时的数据」，而不是今天的行情。
+ */
+export interface CrisisAssessmentRow {
+  id: string;
+  runId: string | null;
+  createdAt: string;
+  title: string;
+  /** 冻结的确定性快照（写入时由服务端计算，读库时已 JSON 解析）。 */
+  snapshot: CrisisSnapshot;
+  prediction: string;
+  probability: number;
+  scenarios: CrisisScenario[];
+  transmission: string[];
+  measures: CrisisMeasure[];
+  confidence: number;
+  sources: string[];
+  warnings: string[];
+  nextReviewAt: string | null;
+  /** 从快照派生的冗余列，便于列表/索引查询（写库时由 service 从 snapshot 回填）。 */
+  score: number;
+  regime: CrisisRegime;
+}
+
+/** `createCrisisAssessment` 的入参。`score`/`regime` 缺省时从 `snapshot` 回填。 */
+export interface NewCrisisAssessment {
+  id: string;
+  runId?: string | null;
+  createdAt?: string;
+  title: string;
+  snapshot: CrisisSnapshot;
+  prediction: string;
+  probability: number;
+  scenarios: CrisisScenario[];
+  transmission?: string[];
+  measures: CrisisMeasure[];
+  confidence?: number;
+  sources?: string[];
+  warnings?: string[];
+  nextReviewAt?: string | null;
+  score?: number;
+  regime?: CrisisRegime;
 }
 
 /* ───────────────────────────── input shapes ───────────────────────────────── */

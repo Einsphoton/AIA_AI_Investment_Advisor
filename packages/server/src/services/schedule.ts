@@ -75,6 +75,13 @@ export function planNextRuns(tasks: ScheduleTask[], from = Date.now()): Schedule
 export interface PipelineStepFlags {
   skipAsset: boolean;
   skipWatchlist: boolean;
+  /**
+   * 经济危机预测（独立 run kind `crisis-analysis`）。
+   *
+   * 任务字段是**可选**的 `runCrisisAnalysis`：缺失 / 非 true 一律视为「不跑」，
+   * 因此老库里的任务配置（没有这个字段）行为完全不变。
+   */
+  skipCrisis: boolean;
   skipIpo: boolean;
   /**
    * 期权卖权阶段（独立 run kind `option-advice`）。
@@ -101,6 +108,8 @@ export function mergeTaskFlags(tasks: ScheduleTask[]): PipelineStepFlags {
   return {
     skipAsset: !step((task) => task.runAssetAnalysis),
     skipWatchlist: !step((task) => task.runWatchlistAnalysis),
+    // 危机预测是可选步骤：缺失即不跑（`=== true` 是为了兼容没有该字段的老配置）。
+    skipCrisis: !step((task) => task.runCrisisAnalysis === true),
     skipIpo: !step((task) => task.runIpoAnalysis),
     // 期权卖权没有独立的任务开关：跟着「投资建议」一起跑（Lead 裁定，见 PipelineStepFlags）。
     skipOption: !step((task) => task.runAdvice),
@@ -120,6 +129,8 @@ export function taskStepLabels(task: ScheduleTask): string[] {
   const steps: string[] = [];
   if (task.runAssetAnalysis) steps.push('资产分析');
   if (task.runWatchlistAnalysis) steps.push('标的分析');
+  // 顺序与 runFullPipeline 的执行顺序一致：asset → watchlist → crisis → ipo → option → advice。
+  if (task.runCrisisAnalysis === true) steps.push('危机预测');
   if (task.runIpoAnalysis) steps.push('打新分析');
   // 期权卖权跟随投资建议步骤（无独立开关），日志里也要能看出来它会跑。
   if (task.runAdvice) steps.push('期权卖权');

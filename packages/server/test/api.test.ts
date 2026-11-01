@@ -1506,6 +1506,7 @@ test('backup/clear: 一键清除所有数据（默认保留 AI 配置，可恢�
     ipoSubscriptions: [],
     optionContracts: [],
     optionSettlements: [],
+    crisisAssessments: [],
   });
   assert.equal(repo.listRuns().length, 0);
   assert.equal(repo.listSessions().length, 0);

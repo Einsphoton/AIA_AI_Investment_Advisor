@@ -26,6 +26,9 @@ import type {
   CreateAssetInput,
   CreateTransactionInput,
   CreateWatchItemInput,
+  CrisisAssessment,
+  CrisisPayload,
+  CrisisSnapshot,
   DashboardPayload,
   DataSourceCatalogueEntry,
   FinancialsResponse,
@@ -371,6 +374,32 @@ export const api = {
       request<OptionSettlementRunResult>(`/options/settlements/${encodeURIComponent(id)}/confirm`, json(input)),
     dismissSettlement: (id: string, input: { note?: string } = {}) =>
       request<OptionSettlement>(`/options/settlements/${encodeURIComponent(id)}/dismiss`, json(input)),
+  },
+
+  /* ── 经济危机预测 + 应对措施（Crisis Radar） ──────────────────────────── */
+  crisis: {
+    /** 已落库的评估：latest / history 摘要 / 风险分 trend。 */
+    get: () => request<CrisisPayload>('/crisis'),
+    /**
+     * 确定性风险快照（宏观指标 + 三大市场压力代理）。
+     *
+     * `force` 跳过服务端的 30 分钟缓存；后端取数失败时也会 **200 返回降级快照**
+     * （`warnings` 写明原因），所以页面应照常渲染并用 warnings 提示，而不是当请求失败处理。
+     */
+    snapshot: (force = false) => request<CrisisSnapshot>(`/crisis/snapshot${force ? '?force=1' : ''}`),
+    detail: (id: string) => request<CrisisAssessment>(`/crisis/${encodeURIComponent(id)}`),
+    remove: (id: string) => request<{ ok: boolean; id: string }>(`/crisis/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    /**
+     * `POST /api/crisis/analyze` 是 SSE 流水线入口（事件与其它流水线一致）。
+     *
+     * 页面**不要**直接调用它取 JSON：统一走全局
+     * `useAgentActivity().run({ path: '/crisis/analyze', title: … })`，推理过程才会进
+     * 右下角全局面板、切页不中断。保留这个方法只是把「危机分析入口路径」收敛在 API
+     * 客户端里（与 `api.options.analyze` 同构），供脚本 / 调试复用。
+     */
+    analyze: (body: unknown = {}) => request<unknown>('/crisis/analyze', json(body)),
+    /** 最近一次 AI 危机预测运行（没有则为 null；老服务端 404 时调用方按 null 降级）。 */
+    lastAnalysis: () => request<AgentRunSummary | null>('/crisis/analyze/last'),
   },
 
   /* ── market ───────────────────────────────────────────────────────────── */

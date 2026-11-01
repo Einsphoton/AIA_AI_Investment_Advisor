@@ -32,11 +32,13 @@ import type {
   AuditRow,
   ChatMessageRow,
   ChatSessionRow,
+  CrisisAssessmentRow,
   IpoOfferPatch,
   IpoOfferRow,
   IpoSubscriptionRow,
   NewAdvice,
   NewAsset,
+  NewCrisisAssessment,
   NewIpoOffer,
   NewIpoSubscription,
   NewOptionContract,
@@ -69,6 +71,8 @@ export interface ExportBundle {
   /** 期权卖权：卖出的合约 + 到期结算记录（老备份缺失时按空数组处理）。 */
   optionContracts: OptionContractRow[];
   optionSettlements: OptionSettlementRow[];
+  /** 经济危机：历史评估记录（老备份缺失时按空数组处理）。 */
+  crisisAssessments: CrisisAssessmentRow[];
 }
 
 /** 自选池筛选：`all` 用于 prompt / 备份 / 计数，其余用于列表展示。 */
@@ -204,6 +208,17 @@ export interface Repo {
   /** 按 `contract_id` 插入或更新：重复扫描同一天不会产生第二条记录。 */
   upsertOptionSettlement(input: NewOptionSettlement): OptionSettlementRow;
   updateOptionSettlement(id: string, patch: OptionSettlementPatch): OptionSettlementRow | undefined;
+
+  /* ── 经济危机预测（评估是历史事实，只增不改） ────────────────────────────── */
+  /**
+   * 历史评估（新 → 旧）。`limit` 默认取 `CRISIS_HISTORY_LIMIT`（30），上限 200。
+   */
+  listCrisisAssessments(filter?: { limit?: number }): CrisisAssessmentRow[];
+  getCrisisAssessment(id: string): CrisisAssessmentRow | undefined;
+  /** 最近一次评估（`created_at DESC LIMIT 1`）；没有评估过返回 undefined。 */
+  getLatestCrisisAssessment(): CrisisAssessmentRow | undefined;
+  createCrisisAssessment(input: NewCrisisAssessment): CrisisAssessmentRow;
+  deleteCrisisAssessment(id: string): boolean;
 
   /* ── agent runs ────────────────────────────────────────────────────────── */
   createRun(input: Omit<RunRow, 'finishedAt' | 'summary' | 'error' | 'turns' | 'promptTokens' | 'completionTokens'> & Partial<RunRow>): RunRow;

@@ -5,6 +5,11 @@
 import type {
   BarInterval,
   BudgetConfig,
+  CrisisMeasureCategory,
+  CrisisMeasureTriggerKind,
+  CrisisRegime,
+  CrisisSignalCategory,
+  CrisisThresholds,
   DataSourceCatalogueEntry,
   DataSourceConfig,
   InstrumentType,
@@ -1411,3 +1416,108 @@ export const LLM_RETRY_BASE_MS = 800;
 export const LLM_MAX_EMPTY_RETRIES = 4;
 /** Base delay before retrying an empty completion (linear in the retry index). */
 export const LLM_EMPTY_RETRY_BASE_MS = 400;
+
+/* ───────────────────── 经济危机预测与应对措施（Crisis Radar） ───────────────── */
+
+/** 危机阶段（由综合风险分分档得出，见 `CRISIS_THRESHOLDS`）。 */
+export const CRISIS_REGIMES: CrisisRegime[] = ['expansion', 'slowdown', 'contraction', 'crisis'];
+
+export const CRISIS_REGIME_LABELS: Record<CrisisRegime, string> = {
+  expansion: '扩张期',
+  slowdown: '放缓期',
+  contraction: '衰退期',
+  crisis: '危机期',
+};
+
+/** 一句话操作基调（Dashboard 小卡与危机页顶部共用）。 */
+export const CRISIS_REGIME_GUIDANCE: Record<CrisisRegime, string> = {
+  expansion: '风险偏好可正常，维持既定配置与定投节奏。',
+  slowdown: '降低新增风险敞口，提高现金与高质量资产比重。',
+  contraction: '以防守为主：控制仓位、保留现金、避免追高与加杠杆。',
+  crisis: '优先保本与流动性：压缩高波动敞口，分批而非一次性行动。',
+};
+
+/** 指标维度标签。 */
+export const CRISIS_SIGNAL_CATEGORY_LABELS: Record<CrisisSignalCategory, string> = {
+  growth: '增长动能',
+  inflation: '通胀与通缩',
+  liquidity: '流动性与信用',
+  market: '市场压力',
+  global: '外部冲击',
+};
+
+/**
+ * 维度权重（合计 1）。某个维度整体缺失时，按剩余维度的权重重新归一，
+ * 因此「数据缺失」只会降低覆盖度，不会把风险分拉向 0。
+ */
+export const CRISIS_CATEGORY_WEIGHTS: Record<CrisisSignalCategory, number> = {
+  growth: 0.28,
+  inflation: 0.14,
+  liquidity: 0.18,
+  market: 0.3,
+  global: 0.1,
+};
+
+/** 风险分分档阈值：< slowdown = 扩张，< contraction = 放缓，< crisis = 衰退，其余为危机。 */
+export const CRISIS_THRESHOLDS: CrisisThresholds = { slowdown: 35, contraction: 55, crisis: 75 };
+
+/** 概率推算的时间窗（月）。 */
+export const CRISIS_HORIZON_MONTHS = 6;
+
+/** 实时快照缓存时长：宏观按月更新、指数分钟级，30 分钟内不必重复打上游。 */
+export const CRISIS_SNAPSHOT_TTL_MS = 30 * 60_000;
+
+/** 一次评估里应对措施的条数上下限（`save_crisis_assessment` 机械校验）。 */
+export const CRISIS_MIN_MEASURES = 3;
+export const CRISIS_MAX_MEASURES = 12;
+
+/** 情景推演的档数上下限（概率合计须 ≈1，容差 ±0.1）。 */
+export const CRISIS_MIN_SCENARIOS = 2;
+export const CRISIS_MAX_SCENARIOS = 4;
+
+/** 历史评估的默认返回条数。 */
+export const CRISIS_HISTORY_LIMIT = 30;
+
+/** 应对措施类别标签。 */
+export const CRISIS_MEASURE_CATEGORY_LABELS: Record<CrisisMeasureCategory, string> = {
+  cash: '现金与流动性',
+  position: '仓位与风险敞口',
+  hedge: '对冲与保护',
+  allocation: '资产配置',
+  income: '现金流与预算',
+  watch: '观察与触发监控',
+  discipline: '纪律与流程',
+};
+
+/** 措施优先级标签：1 立即执行 / 2 条件触发 / 3 结构性安排。 */
+export const CRISIS_MEASURE_PRIORITY_LABELS: Record<1 | 2 | 3, string> = {
+  1: '立即执行',
+  2: '条件触发',
+  3: '结构性安排',
+};
+
+/** 触发方式标签。 */
+export const CRISIS_TRIGGER_LABELS: Record<CrisisMeasureTriggerKind, string> = {
+  immediate: '立即',
+  score_at_least: '风险分 ≥',
+  drawdown_at_least: '回撤 ≥',
+  manual: '人工判断',
+};
+
+/**
+ * 市场压力代理：沪深300 可直接取指数序列；港股/美股的上游指数序列不可用
+ * （实测 HSI 502、SPX 404，见 `services/advice-outcomes.ts` 的同类结论），
+ * 因此用**本市场 ETF 代理**：恒指 → 盈富基金 02800，标普500 → SPY。
+ */
+export const CRISIS_INDEX_PROXIES: {
+  market: Market;
+  code: string;
+  type: InstrumentType;
+  label: string;
+  proxy: boolean;
+}[] = [
+  { market: 'CN', code: '000300', type: 'stock', label: '沪深300指数', proxy: false },
+  { market: 'HK', code: '02800', type: 'etf', label: '盈富基金（恒指代理）', proxy: true },
+  { market: 'US', code: 'SPY', type: 'etf', label: 'SPY（标普500代理）', proxy: true },
+];
+

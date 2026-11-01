@@ -713,6 +713,7 @@ test('repo: export → import 往返一致（merge 去重 / replace 覆盖）', 
       ipoSubscriptions: 0,
       optionContracts: 1,
       optionSettlements: 1,
+      crisisAssessments: 0,
       skipped: 0,
       mode: 'merge',
     });
@@ -741,6 +742,8 @@ test('repo: export → import 往返一致（merge 去重 / replace 覆盖）', 
         // 张数不是正整数、结算指向不存在的合约 → 都该被丢弃。
         optionContracts: [{ ...bundle.optionContracts[0]!, id: 'bad-lots', contracts: 1.5 } as never],
         optionSettlements: [{ ...bundle.optionSettlements[0]!, id: 'orphan-settle', contractId: 'nope' } as never],
+        // 危机评估是 2026-10 新增的必填字段：空数组 = 本次不导入任何评估。
+        crisisAssessments: [],
       },
       'merge',
     );
@@ -928,6 +931,7 @@ test('repo: clearAllData 逐表清空并计数，默认保留设置 / 可选重�
       ipoSubscriptions: 1,
       optionContracts: 1,
       optionSettlements: 1,
+      crisisAssessments: 0,
       settingsReset: false,
       deleted: 17,
     });
@@ -942,6 +946,7 @@ test('repo: clearAllData 逐表清空并计数，默认保留设置 / 可选重�
       ipoSubscriptions: [],
       optionContracts: [],
       optionSettlements: [],
+      crisisAssessments: [],
     });
     assert.equal(repo.listOptionContracts({ status: 'all' }).length, 0, '期权合约不得悬挂');
     assert.equal(repo.listOptionSettlements({ status: 'all' }).length, 0);

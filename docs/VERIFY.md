@@ -660,3 +660,57 @@ git log --oneline -4    # f3f6f10 / 7b943ea / e37f9bb / 6fa363d
 | 产物串检查 | ✅ `packages/web/dist/assets/app.js` 含「推荐理由 / 本期不申购 / verdictReason / 一句话理由」 |
 
 **未做（诚实声明）**：仍未在本轮跑真实模型 E2E（避免重复消耗用户 Key/token）；自洽校验只保证「结论与数字同向」，**不保证模型给定的胜率/预期收益本身校准准确**（那是模型估计，界面上明确标注「AI 推算、非承诺」）。重启服务并重跑一次「AI 打新分析」后，新结论会带 `verdictReason` 且通过自洽校验。
+
+---
+
+## 9. 经济危机预测 + 分档应对措施（2026-10-31 新增需求）
+
+**需求**：在现有能力上补「经济危机的预测」以及「针对危机应采取的措施建议」。
+
+**产品口径（先定边界，再写代码）**：
+
+1. **数由代码算，AI 只解释**：风险分（0–100）、阶段（`expansion/slowdown/contraction/crisis`）、未来 6 个月概率由
+   `services/crisis.ts` 确定性计算（18 条指标 = 8 宏观 + 9 市场压力 + 1 全球冲击；阈值是命名常量并注释「为什么」，
+   缺维度按剩余权重重新归一，**缺数据只降低覆盖度、不把分数拉向 0**）。模型只能用 `get_crisis_indicators` 引用快照，
+   `save_crisis_assessment` 落库时 `snapshot/score/regime/measures[].active/runId` **一律服务端覆盖**（模型改不了分数）。
+2. **措施必须可执行**：只允许股票 / ETF / 场外基金与**卖出期权**（覆盖式卖 Call、现金担保卖 Put）；
+   **禁止买 Put、开空、加杠杆、期货**（本应用无法执行，写了就是不可落地的建议）。每条措施带
+   `trigger`（立即 / 风险分≥N / 回撤≥N% / 手动）、量化目标、护栏与理由，`active` 由服务端用**当前快照**重算。
+3. **历史只增不改**：每次 AI 运行 append 一行 `crisis_assessments`，并把当时的快照整体冻结进 `snapshot` 列，
+   所以「当时为什么这么判断」永远可复盘；风险趋势从历史行推导，而不是重算过去。
+4. **快照失败不阻塞**：`GET /api/crisis/snapshot` 任一上游失败都返回 200 + 中性 50 分空快照 + `warnings`
+   （绝不 500、绝不伪装成 0 风险）；评估流水线里快照失败也降级继续，并强制模型写明「数据缺失」。
+5. **老行为不变**：定时任务的「经济危机预测」是**可选步骤，缺省关闭**（`runCrisisAnalysis === true` 才跑）；
+   手工「一键分析 / run-now」默认包含该阶段（顺序 asset → watchlist → crisis → ipo → option → advice，
+   建议阶段因此能读到本轮刚写入的风险档位）。
+
+**改动面**：`packages/shared`（类型 + 常量：18 条信号口径/四档阈值/措施类别/触发类型/代理指数）、
+`db/schema.ts` + `db/repo.ts`（新表 + CRUD + 备份/导入/清空）、`services/{crisis,crisis-pipeline,crisis-store}.ts`、
+`routes/{crisis,dashboard,agent,settings,index}.ts`、`agent/{tools,prompts,loop}.ts`（2 个新工具）、
+`services/{advice,schedule,auto-retry}.ts`（阶段编排 / 定时开关 / 续跑）、
+`web`（新页面 `/crisis` + Dashboard 危机卡 + 设置定时开关 + 运行记录筛选 + 推理面板实体文案）。
+
+**实测证据（本轮最终态）**：
+
+| 验证项 | 结果 |
+| --- | --- |
+| `npm run typecheck` / `npm run build` | ✅ EXIT=0（shared → server → web 全部通过） |
+| server 测试 | ✅ **484/484**（其中危机专项 57 条：引擎 19、仓储 11、路由 8、工具 10、流水线与编排 9；另同步 flags/备份/清库断言） |
+| web 测试 | ✅ **130/130**（新增 12 条：危机页区块渲染、纯函数口径、路由/导航/设置接线、Dashboard 危机卡、`/crisis` 纳入无头渲染路由表；`render.test.tsx` 已 import 新测试文件——rollup 测试配置是单入口） |
+| `npm run smoke` | ✅ **99/99 通过，0 告警 0 失败**（新增 5 项：`GET /api/crisis` 契约、未知 id 404、DELETE 404、快照实时取数 `score=23/expansion`、Dashboard 含 `crisis:null`） |
+| `npm run check:deploy` | ✅ 部署配置检查全部通过 |
+| `npm run probe:sources` | ⚠️ **24/25**（唯一失败是 Yahoo Finance 403，既有环境限制，非本次改动） |
+| 手工实测（真实上游） | ✅ `GET /api/crisis/snapshot` 用真实宏观 + 日线数据算出 `score=23 / expansion / probability=0.038`，`drivers` 取 `pmi_manufacturing / global_avg_change / m1_m2_spread`；`GET /api/crisis` 在空库返回 `latest:null, history:[], trend:[]`；`GET /api/dashboard` 的 `crisis` 为 `null` 且仪表盘不报错；备份 `clear` 返回 `crisisAssessments` 计数 |
+| 老库迁移 | ✅ 建表用 `CREATE TABLE IF NOT EXISTS` + 索引；`ScheduleTask.runCrisisAnalysis` 缺失一律视为 false（老任务行为完全不变，`settings.ts` 的 zod schema 已同时接受该字段，否则前端勾选会被静默 strip） |
+
+**未做 / 已知局限（诚实声明）**：
+
+1. **没有跑真实模型的危机预测 E2E**（避免消耗用户 Key/token）：工具层机械校验 + 提示词约束能保证
+   「结构合法、分数/阶段/措施状态不被模型篡改」，但**模型写出的预测质量与措施合理性需要用户实际跑一次确认**；
+2. **市场压力用 ETF 代理**：港股/美股的上游指数日线实测不可用（恒指 502、标普 404），改用盈富基金 `02800` /
+   `SPY` 并在数据里标 `proxy:true`、界面打「代理」徽标（跟踪误差是口径局限，不是 bug）；
+3. **宏观数据天然滞后**：GDP 是季度数据、CPI/PPI/PMI 有发布节奏，危机页的「数据期次」列必须一起看；
+   社融没有零 Key 上游，属已知缺口（进 `notes` 而非 `warnings`）；
+4. **概率不是精确预测**：`CrisisSnapshot.probability` 是分数的 logistic 单调映射（52 分≈50%）；
+   `CrisisAssessment.probability` 是模型判断（允许偏离快照，但必须同向并在正文解释），界面把两者分开标注；
+5. **像素级观感**：仍以无头渲染 + 纯函数断言 + 源码接线断言为准，未在浏览器里点过（沙箱无头浏览器不可用）。

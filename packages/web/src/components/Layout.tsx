@@ -26,6 +26,8 @@ const NAV: NavEntry[] = [
   { to: '/', label: 'Dashboard', icon: '◎', end: true },
   { to: '/assets', label: '我的资产', icon: '▤' },
   { to: '/watchlist', label: '我的标的', icon: '☆' },
+  // 危机预警放在「标的 / 建议」之前：先看宏观风险档位，再决定要不要加仓。
+  { to: '/crisis', label: '危机预警', icon: '⚠' },
   // 「AI 投资建议」紧跟「我的标的」：建议是持仓与标的的下游动作，放一起更顺手。
   { to: '/advice', label: 'AI 投资建议', icon: '✦' },
   { to: '/ipo', label: '新股打新', icon: '☄' },
@@ -47,6 +49,11 @@ const TITLES: Record<string, PageMeta> = {
   '/': { title: 'Dashboard', subtitle: '持仓概览 · AI 简报 · 关键信号', eyebrow: 'Portfolio Overview' },
   '/assets': { title: '我的资产', subtitle: '持仓、交易记录与逐项 AI 分析', eyebrow: 'Asset Ledger' },
   '/watchlist': { title: '我的标的', subtitle: '自选池与 AI 挖掘出的候选标的', eyebrow: 'Watch Universe' },
+  '/crisis': {
+    title: '危机预警',
+    subtitle: '确定性指标 · AI 情景推演 · 分档应对措施与触发监控',
+    eyebrow: 'Crisis Radar',
+  },
   '/ipo': { title: '新股打新', subtitle: 'A股 / 港股 / 美股打新信息 · AI 申购建议 · 中签自动入账', eyebrow: 'IPO Desk' },
   '/options': {
     title: '期权卖权',

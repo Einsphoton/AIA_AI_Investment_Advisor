@@ -9,6 +9,14 @@
  * Owner: agent-engine.
  */
 import {
+  CRISIS_HORIZON_MONTHS,
+  CRISIS_MAX_MEASURES,
+  CRISIS_MAX_SCENARIOS,
+  CRISIS_MIN_MEASURES,
+  CRISIS_MIN_SCENARIOS,
+  CRISIS_REGIME_LABELS,
+  CRISIS_SNAPSHOT_TTL_MS,
+  CRISIS_THRESHOLDS,
   DEFAULT_WATCHLIST_RETIRE_DELETE_RUNS,
   HK_OPTION_MULTIPLIER_FALLBACK,
   MARKET_CURRENCY,
@@ -22,6 +30,11 @@ import {
   type AgentEvent,
   type AgentRunKind,
   type BudgetStatus,
+  type CrisisMeasure,
+  type CrisisMeasureCategory,
+  type CrisisMeasureTriggerKind,
+  type CrisisScenario,
+  type CrisisSnapshot,
   type InstrumentType,
   type IpoAdviceVerdict,
   type IpoMarketStatus,
@@ -54,6 +67,12 @@ import { fundInfo } from '../datasources/fund.js';
 import { fetchUrl } from '../datasources/websearch.js';
 import { buildOptionAdvicePlan, loadOptionChain, screenOptionCandidates } from '../services/options.js';
 import {
+  CRISIS_SNAPSHOT_KV_KEY,
+  computeCrisisSnapshot,
+  evaluateMeasureTriggers,
+  regimeOf,
+} from '../services/crisis.js';
+import {
   ipoOfferDetail,
   ipoUid,
   listIpoPayload,
@@ -62,7 +81,7 @@ import {
 } from '../services/ipo.js';
 import { randomUUID } from 'node:crypto';
 
-export type AllowWrite = 'asset' | 'watchlist' | 'advice' | 'briefing' | 'settings' | 'ipo';
+export type AllowWrite = 'asset' | 'watchlist' | 'advice' | 'briefing' | 'settings' | 'ipo' | 'crisis';
 
 export interface ToolContext {
   runId: string;
@@ -2438,6 +2457,698 @@ const recordIpoAllotment: RegisteredTool = {
   },
 };
 
+/* ══════════════════ 经济危机预测（Crisis Radar · ARCHITECTURE §4.2） ══════════════════
+ *
+ * 「数」由 services/crisis.ts 的确定性引擎产出（风险分/阶段/概率/指标读数），
+ * 这里的两个工具只负责：① 把快照交给模型引用；② 把模型写的评估机械校验后落库。
+ *
+ * **服务端覆盖（刻意让模型说了不算）**：快照来自 kv 缓存或重新计算，`score`/`regime`
+ * 从快照派生，`measures[].active` 用 `evaluateMeasureTriggers` 按当前快照重算，
+ * `runId` 用本次运行 id —— 模型传入这些字段一律被忽略，避免「AI 自称已触发」。
+ */
+
+const CRISIS_MEASURE_CATEGORIES: readonly CrisisMeasureCategory[] = [
+  'cash',
+  'position',
+  'hedge',
+  'allocation',
+  'income',
+  'watch',
+  'discipline',
+];
+const CRISIS_TRIGGER_KINDS: readonly CrisisMeasureTriggerKind[] = [
+  'immediate',
+  'score_at_least',
+  'drawdown_at_least',
+  'manual',
+];
+
+/** 快照年龄（`asOf` 不可解析视为无限旧）。 */
+function crisisSnapshotAgeMs(snapshot: CrisisSnapshot): number {
+  const at = Date.parse(snapshot.asOf);
+  return Number.isFinite(at) ? Date.now() - at : Number.POSITIVE_INFINITY;
+}
+
+/** 从 kv 读取最近一次确定性快照；坏数据 / 缺关键字段一律按「没有」处理（绝不抛）。 */
+function readCachedCrisisSnapshot(repo: Repo): CrisisSnapshot | null {
+  try {
+    const raw = repo.getKv(CRISIS_SNAPSHOT_KV_KEY);
+    if (!raw || raw === 'null') return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return null;
+    // `services/crisis.ts` 的缓存格式是 `{ at, snapshot }`；这里也容忍裸快照
+    // （测试注入 / 旧缓存），但两者都必须通过同一套字段校验。
+    const wrapper = parsed as Record<string, unknown>;
+    const candidate =
+      wrapper.snapshot && typeof wrapper.snapshot === 'object'
+        ? (wrapper.snapshot as Partial<CrisisSnapshot>)
+        : (parsed as Partial<CrisisSnapshot>);
+    if (!candidate || typeof candidate !== 'object') return null;
+    if (typeof candidate.score !== 'number' || !Number.isFinite(candidate.score)) return null;
+    if (!Array.isArray(candidate.signals) || !Array.isArray(candidate.indices)) return null;
+    return {
+      asOf: typeof candidate.asOf === 'string' ? candidate.asOf : new Date(0).toISOString(),
+      score: candidate.score,
+      regime: candidate.regime ?? regimeOf(candidate.score),
+      probability:
+        typeof candidate.probability === 'number' && Number.isFinite(candidate.probability) ? candidate.probability : 0,
+      horizonMonths:
+        typeof candidate.horizonMonths === 'number' && candidate.horizonMonths > 0
+          ? candidate.horizonMonths
+          : CRISIS_HORIZON_MONTHS,
+      drivers: Array.isArray(candidate.drivers)
+        ? candidate.drivers.filter((id): id is string => typeof id === 'string')
+        : [],
+      signals: candidate.signals,
+      indices: candidate.indices,
+      thresholds: candidate.thresholds ?? CRISIS_THRESHOLDS,
+      warnings: Array.isArray(candidate.warnings)
+        ? candidate.warnings.filter((w): w is string => typeof w === 'string')
+        : [],
+      notes: Array.isArray(candidate.notes) ? candidate.notes.filter((n): n is string => typeof n === 'string') : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+interface ResolvedCrisisSnapshot {
+  snapshot: CrisisSnapshot;
+  /** true = 用的是过期缓存（上游重算失败），必须在结果里如实标出。 */
+  stale: boolean;
+  warnings: string[];
+}
+
+/**
+ * 取当前快照：新鲜缓存 → 重算（引擎内部还有一层 30 分钟 TTL）→ 过期缓存兜底。
+ *
+ * 永不在「有缓存但重算失败」时抛错：降级可观测（ARCHITECTURE §5），把失败原因交给
+ * 调用方写进 warnings / 工具结果，而不是让整次分析失败。
+ */
+async function resolveCrisisSnapshot(repo: Repo, refresh: boolean): Promise<ResolvedCrisisSnapshot> {
+  const cached = readCachedCrisisSnapshot(repo);
+  if (cached && !refresh && crisisSnapshotAgeMs(cached) <= CRISIS_SNAPSHOT_TTL_MS) {
+    return { snapshot: cached, stale: false, warnings: [] };
+  }
+  try {
+    const snapshot = await computeCrisisSnapshot(repo, { force: refresh });
+    return { snapshot, stale: false, warnings: [] };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (cached) {
+      const ageMinutes = Math.round(crisisSnapshotAgeMs(cached) / 60_000);
+      return {
+        snapshot: cached,
+        stale: true,
+        warnings: [
+          `危机快照已过期（${Number.isFinite(ageMinutes) ? `${ageMinutes} 分钟前` : '时间未知'}）且上游重算失败：${message}；本次沿用缓存快照，结论需标注数据时效。`,
+        ],
+      };
+    }
+    throw error;
+  }
+}
+
+/** 快照的紧凑表示（控制提示词 token，同时保留全部可引用字段）。 */
+function compactCrisisSnapshot(snapshot: CrisisSnapshot): Record<string, unknown> {
+  const sources = new Set<string>();
+  for (const signal of snapshot.signals) if (signal.source) sources.add(signal.source);
+  for (const index of snapshot.indices) if (index.source) sources.add(index.source);
+  return {
+    asOf: snapshot.asOf,
+    score: snapshot.score,
+    regime: snapshot.regime,
+    regimeLabel: CRISIS_REGIME_LABELS[snapshot.regime] ?? snapshot.regime,
+    probability: snapshot.probability,
+    horizonMonths: snapshot.horizonMonths,
+    drivers: snapshot.drivers,
+    thresholds: snapshot.thresholds,
+    signals: snapshot.signals.map((signal) => ({
+      id: signal.id,
+      label: signal.label,
+      category: signal.category,
+      value: signal.value,
+      prevValue: signal.prevValue,
+      unit: signal.unit,
+      period: signal.period,
+      risk: signal.risk,
+      contribution: signal.contribution,
+      direction: signal.direction,
+      note: signal.note,
+    })),
+    indices: snapshot.indices.map((index) => ({
+      label: index.label,
+      code: index.code,
+      market: index.market,
+      proxy: index.proxy,
+      price: index.price,
+      drawdownPct: index.drawdownPct,
+      volatilityPct: index.volatilityPct,
+      ma200DeviationPct: index.ma200DeviationPct,
+      period: index.period,
+    })),
+    sources: [...sources],
+    warnings: snapshot.warnings,
+    notes: snapshot.notes,
+  };
+}
+
+/** 快照里出现过的数据源（模型没给 sources 时回填，保证评估可追溯）。 */
+function crisisSourcesOf(snapshot: CrisisSnapshot): string[] {
+  const sources = new Set<string>();
+  for (const signal of snapshot.signals) if (signal.source) sources.add(signal.source);
+  for (const index of snapshot.indices) if (index.source) sources.add(index.source);
+  return [...sources].slice(0, 20);
+}
+
+/** 参数数组：接受对象数组，也接受 JSON 字符串（模型偶尔把数组序列化成字符串）。 */
+function asObjectList(value: unknown): Record<string, unknown>[] | null {
+  let raw: unknown = value;
+  if (typeof raw === 'string') {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(raw)) return null;
+  const out: Record<string, unknown>[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    out.push(item as Record<string, unknown>);
+  }
+  return out;
+}
+
+/** 字符串数组：接受数组或 JSON 字符串；空字符串被丢弃，非字符串返回 null。 */
+function asStringList(value: unknown): string[] | null {
+  let raw: unknown = value;
+  if (typeof raw === 'string') {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') return null;
+    const text = item.trim();
+    if (text) out.push(text);
+  }
+  return out;
+}
+
+const getCrisisIndicators: RegisteredTool = {
+  descriptor: {
+    name: 'get_crisis_indicators',
+    description:
+      '获取经济危机确定性快照（Crisis Radar）：综合风险分 0-100、危机阶段（扩张/放缓/衰退/危机）、未来 6 个月进入衰退/危机的推算概率、贡献最大的驱动指标、逐条宏观与市场压力指标读数、三个市场代理指数的回撤/波动/均线偏离，以及 warnings（真实故障/降级）与 notes（口径与覆盖缺口）。' +
+      '所有数字由服务端确定性计算，你只能引用、不能改写；缺失指标的 value 是 null 并附 note，绝不当 0。默认命中 30 分钟缓存；refresh=true 强制重算（较慢）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        refresh: {
+          type: 'boolean',
+          description: 'true = 忽略缓存强制重新抓取上游（默认 false，30 分钟内复用缓存）',
+        },
+      },
+      required: [],
+    },
+  },
+  async handler(args, ctx) {
+    const rawRefresh = args.refresh;
+    const refresh = rawRefresh === true || str(args, 'refresh').toLowerCase() === 'true';
+    let resolved: ResolvedCrisisSnapshot;
+    try {
+      resolved = await resolveCrisisSnapshot(ctx.repo, refresh);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return fail(
+        '危机指标不可用',
+        'upstream',
+        `无法计算危机快照：${message}。不要编造风险分或概率；可改用 get_macro / get_series 取宏观与指数数据自行判断，并在结论里写「数据缺失：危机快照——上游不可用」。`,
+      );
+    }
+    const snapshot = resolved.snapshot;
+    const label = CRISIS_REGIME_LABELS[snapshot.regime] ?? snapshot.regime;
+    return ok(
+      `危机风险分 ${round(snapshot.score, 1)}（${label}），未来 ${snapshot.horizonMonths} 个月进入衰退/危机概率约 ${Math.round(
+        snapshot.probability * 100,
+      )}%${resolved.stale ? '（沿用过期缓存）' : ''}`,
+      {
+        ...compactCrisisSnapshot(snapshot),
+        ...(resolved.stale ? { stale: true } : {}),
+        ...(resolved.warnings.length > 0 ? { cacheWarnings: resolved.warnings } : {}),
+      },
+    );
+  },
+};
+
+const saveCrisisAssessment: RegisteredTool = {
+  requiresWrite: 'crisis',
+  descriptor: {
+    name: 'save_crisis_assessment',
+    // 只对危机分析流水线 / Chat / 自定义运行开放：其它流水线（资产、打新、建议）没有
+    // 危机上下文，模型在这些运行里「顺手」写评估只会写出与快照脱节的垃圾数据。
+    kinds: ['crisis-analysis', 'chat', 'custom'],
+    description:
+      '写入一次经济危机预测评估（历史留存，只增不改）。' +
+      'title（8-80 字）、prediction（Markdown 全文 ≥200 字，必须用 `##` 六段式：当前阶段诊断/预测情景/传导路径/组合冲击/应对措施/复审与失效条件）、probability（0-1，未来 6 个月进入衰退/危机的综合概率）、confidence（0-1）、' +
+      `scenarios（${CRISIS_MIN_SCENARIOS}-${CRISIS_MAX_SCENARIOS} 档，每档 label/probability/description/portfolioImpact，概率各自 0-1 且合计 1±0.1）、transmission（1-5 条传导路径）、measures（${CRISIS_MIN_MEASURES}-${CRISIS_MAX_MEASURES} 条可执行措施：category/priority(1|2|3)/title(≥4 字)/action(≥8 字)/rationale/target/guardrail/trigger{kind,threshold,market,note}）。` +
+      '**服务端覆盖**：snapshot 用服务端最新快照、score/regime 从快照派生、measures[].active 由服务端按当前快照重新求值、runId 由服务端填 —— 你传入的这些字段无效。措施只能在本应用能力内执行：买卖股票/ETF/场外基金、卖期权（covered call / cash secured put），**禁止建议买入 Put、开空或加杠杆**。',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: '评估标题 8-80 字，写清时间范围与核心结论，例如「2026Q4 经济危机风险评估：放缓后期，6 个月内衰退概率 38%」',
+        },
+        prediction: {
+          type: 'string',
+          description:
+            'Markdown 分析全文（≥200 字，建议 800-1500 字）。必须用 `## 一、…` 六段式：① 当前阶段诊断（引用快照信号与风险分）② 预测情景（2-4 档、3/6/12 月时间窗、概率与推演依据、失效条件）③ 传导路径（最多 5 条）④ 组合冲击（引用用户真实持仓/现金/预算数字）⑤ 应对措施（3-12 条，可执行、带量化目标）⑥ 复审时间与观察指标。关键数字加粗，可用两列指标表 / ```metrics / ```chart。',
+        },
+        probability: {
+          type: 'number',
+          description: '未来 6 个月进入衰退/危机的综合概率，0-1（0.38 = 38%），须与 scenarios 的概率口径一致，不得与快照分数自相矛盾',
+        },
+        confidence: { type: 'number', description: '0-1 置信度：数据覆盖不足、情景分歧大时给低值' },
+        scenarios: {
+          type: 'array',
+          description: `${CRISIS_MIN_SCENARIOS}-${CRISIS_MAX_SCENARIOS} 档情景推演，概率合计须为 1±0.1（≈100%）`,
+          items: {
+            type: 'object',
+            properties: {
+              label: { type: 'string', description: '情景名，例如「软着陆」「温和衰退」「深度危机」' },
+              probability: { type: 'number', description: '该档概率 0-1，各档合计 ≈1' },
+              horizonMonths: { type: 'number', description: '该情景的兑现时间窗（月），默认 6' },
+              description: { type: 'string', description: '推演依据：哪些指标怎么演化到这一档' },
+              triggers: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '若出现哪些可观察信号则进入/确认这一档',
+              },
+              portfolioImpact: { type: 'string', description: '对用户组合的具体影响（按持仓市场/行业说明）' },
+            },
+            required: ['label', 'probability', 'description', 'portfolioImpact'],
+          },
+        },
+        transmission: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '1-5 条传导路径：从哪个指标/市场 → 通过什么机制 → 影响到用户持仓的哪些行业/标的',
+        },
+        measures: {
+          type: 'array',
+          description: `${CRISIS_MIN_MEASURES}-${CRISIS_MAX_MEASURES} 条可执行应对措施`,
+          items: {
+            type: 'object',
+            properties: {
+              category: {
+                type: 'string',
+                enum: ['cash', 'position', 'hedge', 'allocation', 'income', 'watch', 'discipline'],
+                description: 'cash 现金与流动性 / position 仓位 / hedge 对冲保护 / allocation 配置 / income 现金流预算 / watch 观察监控 / discipline 纪律流程',
+              },
+              priority: { type: 'number', enum: [1, 2, 3], description: '1 立即执行 / 2 条件触发 / 3 结构性安排' },
+              title: { type: 'string', description: '措施标题（≥4 字），例如「现金比例提高到 30%」' },
+              action: { type: 'string', description: '具体可执行动作（≥8 字），写清买/卖/暂停什么、分批节奏；只能买卖股票/ETF/场外基金或卖期权' },
+              rationale: { type: 'string', description: '为什么这么做：引用快照指标或组合数据' },
+              target: { type: 'string', description: '量化目标，例如「现金占组合 ≥30%」「单市场仓位 ≤20%」「每月减仓不超过 10%」' },
+              guardrail: { type: 'string', description: '护栏：与预算/持仓/交易单位冲突时的边界说明，例如「卖出不触发预算占用」「保留 6 个月生活费后再动用」' },
+              trigger: {
+                type: 'object',
+                description: '触发方式：immediate 立即 / score_at_least 风险分达到阈值 / drawdown_at_least 回撤达到阈值 / manual 人工判断。active 由服务端按当前快照求值',
+                properties: {
+                  kind: { type: 'string', enum: ['immediate', 'score_at_least', 'drawdown_at_least', 'manual'] },
+                  threshold: { type: 'number', description: 'score_at_least：风险分 0-100；drawdown_at_least：回撤 %（正数 0-100）' },
+                  market: { type: 'string', enum: ['CN', 'HK', 'US'], description: '可选：只针对某个市场' },
+                  note: { type: 'string', description: '可选的触发说明' },
+                },
+                required: ['kind'],
+              },
+            },
+            required: ['category', 'priority', 'title', 'action', 'rationale', 'trigger'],
+          },
+        },
+        sources: { type: 'array', items: { type: 'string' }, description: '数据来源（可选；服务端会从快照回填）' },
+        warnings: { type: 'array', items: { type: 'string' }, description: '数据缺失/降级说明（可选，会与快照 warnings 合并）' },
+        nextReviewAt: {
+          type: 'string',
+          description: '下次复审时间（ISO 8601，例如 2026-11-14T08:00:00+08:00）；建议 2-4 周内',
+        },
+      },
+      required: ['title', 'prediction', 'probability', 'confidence', 'scenarios', 'transmission', 'measures'],
+    },
+  },
+  async handler(args, ctx) {
+    // ── ① 标题与正文（决定界面可读性，必须机械可判定）──
+    const title = str(args, 'title').replace(/\s+/g, ' ').trim();
+    if (title.length < 8 || title.length > 80) {
+      return fail(
+        'title 长度不合规',
+        'bad_request',
+        `title 需 8-80 个字符（当前 ${title.length} 个）。写清时间范围与核心结论，例如「2026Q4 经济危机风险评估：放缓期，6 个月内衰退概率 38%」。`,
+      );
+    }
+    const prediction = str(args, 'prediction');
+    if (prediction.length < 200) {
+      return fail(
+        'prediction 太短',
+        'bad_request',
+        `prediction 必须是有依据的 Markdown 全文（≥200 字，当前 ${prediction.length} 字）。请按六段式补全分析，引用 get_crisis_indicators 返回的信号与用户持仓数字。`,
+      );
+    }
+    if (!prediction.includes('##')) {
+      return fail(
+        'prediction 缺少分段',
+        'bad_request',
+        'prediction 必须用 Markdown `## 一、当前阶段诊断` 这样的分段（六段式：诊断 / 预测情景 / 传导路径 / 组合冲击 / 应对措施 / 复审与失效条件），当前没有任何 `##` 标题。',
+      );
+    }
+
+    // ── ② 概率与置信度 ──
+    const probability = optNum(args, 'probability');
+    if (probability === undefined) {
+      return fail(
+        '缺少 probability',
+        'bad_request',
+        '必须给出 probability（0-1）：未来 6 个月进入衰退/危机的综合概率，且要与 scenarios 各档概率、快照风险分自洽。',
+      );
+    }
+    if (probability < 0 || probability > 1) {
+      return fail(
+        'probability 超出范围',
+        'bad_request',
+        `probability 需在 0-1 之间（0.38 = 38%），当前 ${probability}。如果你算的是百分数，请除以 100。`,
+      );
+    }
+    const confidence = optNum(args, 'confidence');
+    if (confidence === undefined) {
+      return fail('缺少 confidence', 'bad_request', '必须给出 confidence（0-1 置信度）：数据覆盖不足或情景分歧大时给低值。');
+    }
+    if (confidence < 0 || confidence > 1) {
+      return fail('confidence 超出范围', 'bad_request', `confidence 需在 0-1 之间，当前 ${confidence}。`);
+    }
+
+    // ── ③ 情景推演：2-4 档、各自 0-1、合计 1±0.1 ──
+    const scenarioItems = asObjectList(args.scenarios);
+    if (!scenarioItems) {
+      return fail(
+        'scenarios 格式错误',
+        'bad_request',
+        'scenarios 必须是 2-4 个对象的数组，每档含 label / probability / description / portfolioImpact（可选 horizonMonths / triggers）。',
+      );
+    }
+    if (scenarioItems.length < CRISIS_MIN_SCENARIOS || scenarioItems.length > CRISIS_MAX_SCENARIOS) {
+      return fail(
+        `scenarios 档数不合规`,
+        'bad_request',
+        `scenarios 需 ${CRISIS_MIN_SCENARIOS}-${CRISIS_MAX_SCENARIOS} 档，当前 ${scenarioItems.length} 档。`,
+      );
+    }
+    const scenarios: CrisisScenario[] = [];
+    let scenarioSum = 0;
+    for (let index = 0; index < scenarioItems.length; index += 1) {
+      const item = scenarioItems[index]!;
+      const ord = index + 1;
+      const label = str(item, 'label');
+      if (!label) {
+        return fail(`第 ${ord} 档情景缺少 label`, 'bad_request', `scenarios 第 ${ord} 档的 label 为空，请给出情景名（例如「软着陆」）。`);
+      }
+      const scenarioProbability = optNum(item, 'probability');
+      if (scenarioProbability === undefined || scenarioProbability < 0 || scenarioProbability > 1) {
+        return fail(
+          `第 ${ord} 档情景 probability 不合法`,
+          'bad_request',
+          `scenarios 第 ${ord} 档（${label}）的 probability 需在 0-1 之间，当前 ${String(item.probability)}。`,
+        );
+      }
+      const description = str(item, 'description');
+      if (!description) {
+        return fail(
+          `第 ${ord} 档情景缺少 description`,
+          'bad_request',
+          `scenarios 第 ${ord} 档（${label}）必须写清推演依据（哪些指标怎样演化到这一档）。`,
+        );
+      }
+      const portfolioImpact = str(item, 'portfolioImpact');
+      if (!portfolioImpact) {
+        return fail(
+          `第 ${ord} 档情景缺少 portfolioImpact`,
+          'bad_request',
+          `scenarios 第 ${ord} 档（${label}）必须写清对用户组合的影响（按持仓市场/行业说明）。`,
+        );
+      }
+      const horizonRaw = optNum(item, 'horizonMonths');
+      const horizonMonths =
+        horizonRaw !== undefined && Number.isFinite(horizonRaw) && horizonRaw > 0
+          ? horizonRaw
+          : CRISIS_HORIZON_MONTHS;
+      scenarios.push({
+        id: randomUUID(),
+        label,
+        probability: scenarioProbability,
+        horizonMonths,
+        description,
+        triggers: asStringList(item.triggers) ?? [],
+        portfolioImpact,
+      });
+      scenarioSum += scenarioProbability;
+    }
+    if (Math.abs(scenarioSum - 1) > 0.1 + 1e-9) {
+      return fail(
+        '情景概率合计不为 1',
+        'bad_request',
+        `各档情景概率合计需为 1±0.1（≈100%），当前合计 ${round(scenarioSum, 3)}：${scenarios
+          .map((scenario) => `${scenario.label} ${Math.round(scenario.probability * 100)}%`)
+          .join('、')}。请调整各档概率后重试。`,
+      );
+    }
+
+    // ── ④ 传导路径：1-5 条非空 ──
+    const transmission = asStringList(args.transmission);
+    if (!transmission) {
+      return fail('transmission 格式错误', 'bad_request', 'transmission 必须是字符串数组（1-5 条传导路径）。');
+    }
+    if (transmission.length < 1 || transmission.length > 5) {
+      return fail(
+        'transmission 条数不合规',
+        'bad_request',
+        `transmission 需 1-5 条，当前 ${transmission.length} 条（空字符串不计入）。每条写成「指标/市场 → 机制 → 受影响行业」。`,
+      );
+    }
+
+    // ── ⑤ 应对措施：3-12 条，字段逐一校验 ──
+    const measureItems = asObjectList(args.measures);
+    if (!measureItems) {
+      return fail(
+        'measures 格式错误',
+        'bad_request',
+        `measures 必须是 ${CRISIS_MIN_MEASURES}-${CRISIS_MAX_MEASURES} 个对象的数组，每条含 category / priority / title / action / rationale / trigger。`,
+      );
+    }
+    if (measureItems.length < CRISIS_MIN_MEASURES || measureItems.length > CRISIS_MAX_MEASURES) {
+      return fail(
+        'measures 条数不合规',
+        'bad_request',
+        `measures 需 ${CRISIS_MIN_MEASURES}-${CRISIS_MAX_MEASURES} 条，当前 ${measureItems.length} 条。`,
+      );
+    }
+    const measures: CrisisMeasure[] = [];
+    for (let index = 0; index < measureItems.length; index += 1) {
+      const item = measureItems[index]!;
+      const ord = index + 1;
+      const where = `measures 第 ${ord} 条`;
+      const category = str(item, 'category').toLowerCase() as CrisisMeasureCategory;
+      if (!CRISIS_MEASURE_CATEGORIES.includes(category)) {
+        return fail(
+          `第 ${ord} 条措施 category 无效`,
+          'bad_request',
+          `${where}的 category 必须是 cash / position / hedge / allocation / income / watch / discipline 之一，当前「${str(item, 'category')}」。`,
+        );
+      }
+      const priorityRaw = optNum(item, 'priority');
+      if (priorityRaw === undefined || !Number.isInteger(priorityRaw) || priorityRaw < 1 || priorityRaw > 3) {
+        return fail(
+          `第 ${ord} 条措施 priority 无效`,
+          'bad_request',
+          `${where}的 priority 必须是 1（立即执行）/ 2（条件触发）/ 3（结构性安排），当前 ${String(item.priority)}。`,
+        );
+      }
+      const measureTitle = str(item, 'title');
+      if (measureTitle.length < 4) {
+        return fail(
+          `第 ${ord} 条措施 title 太短`,
+          'bad_request',
+          `${where}的 title 至少 4 个字符，写清动作与目标（例如「现金比例提高到 30%」），当前「${measureTitle}」。`,
+        );
+      }
+      const action = str(item, 'action');
+      if (action.length < 8) {
+        return fail(
+          `第 ${ord} 条措施 action 太短`,
+          'bad_request',
+          `${where}（${measureTitle}）的 action 至少 8 个字符，要写清具体买卖/暂停什么、分批节奏与数量。`,
+        );
+      }
+      const rationale = str(item, 'rationale');
+      if (!rationale) {
+        return fail(
+          `第 ${ord} 条措施缺少 rationale`,
+          'bad_request',
+          `${where}（${measureTitle}）必须给出 rationale：引用快照指标或组合数据说明为什么这么做。`,
+        );
+      }
+      const triggerRaw = item.trigger;
+      if (!triggerRaw || typeof triggerRaw !== 'object' || Array.isArray(triggerRaw)) {
+        return fail(
+          `第 ${ord} 条措施缺少 trigger`,
+          'bad_request',
+          `${where}（${measureTitle}）必须给出 trigger 对象：{ kind: immediate|score_at_least|drawdown_at_least|manual, threshold?, market? }。`,
+        );
+      }
+      const triggerArgs = triggerRaw as Record<string, unknown>;
+      const kind = str(triggerArgs, 'kind').toLowerCase() as CrisisMeasureTriggerKind;
+      if (!CRISIS_TRIGGER_KINDS.includes(kind)) {
+        return fail(
+          `第 ${ord} 条措施 trigger.kind 无效`,
+          'bad_request',
+          `${where}（${measureTitle}）的 trigger.kind 必须是 immediate / score_at_least / drawdown_at_least / manual，当前「${str(triggerArgs, 'kind')}」。`,
+        );
+      }
+      const trigger: CrisisMeasure['trigger'] = { kind };
+      if (kind === 'score_at_least' || kind === 'drawdown_at_least') {
+        const threshold = optNum(triggerArgs, 'threshold');
+        if (threshold === undefined) {
+          return fail(
+            `第 ${ord} 条措施缺少 trigger.threshold`,
+            'bad_request',
+            `${where}（${measureTitle}）的 trigger.kind=${kind} 必须给 threshold（${
+              kind === 'score_at_least' ? '风险分 0-100' : '回撤 % 0-100'
+            }）。`,
+          );
+        }
+        if (threshold < 0 || threshold > 100) {
+          return fail(
+            `第 ${ord} 条措施 trigger.threshold 超出范围`,
+            'bad_request',
+            `${where}（${measureTitle}）的 trigger.threshold 需在 0-100 之间，当前 ${threshold}。`,
+          );
+        }
+        trigger.threshold = threshold;
+      }
+      const triggerMarket = str(triggerArgs, 'market').toUpperCase();
+      if (triggerMarket) {
+        if (triggerMarket !== 'CN' && triggerMarket !== 'HK' && triggerMarket !== 'US') {
+          return fail(
+            `第 ${ord} 条措施 trigger.market 无效`,
+            'bad_request',
+            `${where}（${measureTitle}）的 trigger.market 只能是 CN / HK / US，当前「${str(triggerArgs, 'market')}」。`,
+          );
+        }
+        trigger.market = triggerMarket;
+      }
+      const triggerNote = str(triggerArgs, 'note');
+      if (triggerNote) trigger.note = triggerNote;
+      measures.push({
+        id: randomUUID(),
+        category,
+        priority: priorityRaw as 1 | 2 | 3,
+        title: measureTitle,
+        action,
+        rationale,
+        trigger,
+        active: false, // 由服务端按当前快照覆盖
+        target: str(item, 'target'),
+        guardrail: str(item, 'guardrail'),
+      });
+    }
+
+    // ── ⑥ 服务端覆盖：快照 / score / regime / active / runId 一律不使用模型输入 ──
+    let resolved: ResolvedCrisisSnapshot;
+    try {
+      resolved = await resolveCrisisSnapshot(ctx.repo, false);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return fail(
+        '无法获取危机快照',
+        'upstream',
+        `写入评估前无法取得确定性快照：${message}。请先调用 get_crisis_indicators 确认数据源可用，再重试写入。`,
+      );
+    }
+    const snapshot = resolved.snapshot;
+    const regimeLabel = CRISIS_REGIME_LABELS[snapshot.regime] ?? snapshot.regime;
+    const activeMeasures = evaluateMeasureTriggers(measures, snapshot);
+    const activeCount = activeMeasures.filter((measure) => measure.active).length;
+
+    // ── ⑦ 复审时间与来源/告警 ──
+    const nextReviewRaw = str(args, 'nextReviewAt');
+    let nextReviewAt: string | null = null;
+    if (nextReviewRaw) {
+      const parsed = Date.parse(nextReviewRaw);
+      if (!Number.isFinite(parsed)) {
+        return fail(
+          'nextReviewAt 不是合法时间',
+          'bad_request',
+          `nextReviewAt 需为 ISO 8601 时间（例如 2026-11-14T08:00:00+08:00），当前「${nextReviewRaw}」。`,
+        );
+      }
+      nextReviewAt = new Date(parsed).toISOString();
+    }
+    const providedSources = asStringList(args.sources);
+    const sources = providedSources && providedSources.length > 0 ? providedSources.slice(0, 20) : crisisSourcesOf(snapshot);
+    const providedWarnings = asStringList(args.warnings) ?? [];
+    const warnings = [...new Set([...snapshot.warnings, ...resolved.warnings, ...providedWarnings])].slice(0, 20);
+
+    let created: { id: string };
+    try {
+      created = ctx.repo.createCrisisAssessment({
+        id: randomUUID(),
+        runId: ctx.runId,
+        createdAt: new Date().toISOString(),
+        title,
+        snapshot,
+        prediction,
+        probability,
+        scenarios,
+        transmission,
+        measures: activeMeasures,
+        confidence,
+        sources,
+        warnings,
+        nextReviewAt,
+        score: snapshot.score,
+        regime: snapshot.regime,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return fail('写入危机评估失败', 'internal', `数据库写入失败：${message}。请稍后重试；若持续失败请检查服务端日志。`);
+    }
+
+    return ok(
+      `已写入危机评估「${title}」：风险分 ${round(snapshot.score, 1)}（${regimeLabel}），未来 ${
+        snapshot.horizonMonths
+      } 个月概率 ${Math.round(probability * 100)}%，措施 ${activeMeasures.length} 条（当前已触发 ${activeCount} 条）`,
+      {
+        id: created.id,
+        score: snapshot.score,
+        regime: snapshot.regime,
+        regimeLabel,
+        probability,
+        confidence,
+        scenarioCount: scenarios.length,
+        measureCount: activeMeasures.length,
+        activeMeasureCount: activeCount,
+        nextReviewAt,
+        ...(resolved.stale ? { staleSnapshot: true } : {}),
+      },
+      { entity: { action: 'created', entity: 'crisis', id: created.id, label: title } },
+    );
+  },
+};
+
 export const TOOLS: RegisteredTool[] = [
   marketSearch,
   getQuote,
@@ -2447,6 +3158,8 @@ export const TOOLS: RegisteredTool[] = [
   getFundInfo,
   getDividends,
   getMacro,
+  // 经济危机：确定性快照（只读，供危机预测 / Chat 引用）。
+  getCrisisIndicators,
   webSearchTool,
   fetchUrlTool,
   getNewsTool,
@@ -2459,6 +3172,8 @@ export const TOOLS: RegisteredTool[] = [
   getIpoOffer,
   getIpoProspectus,
   saveIpoAnalysis,
+  // 经济危机：写入一次评估（requiresWrite='crisis'）。
+  saveCrisisAssessment,
   recordIpoSubscription,
   recordIpoAllotment,
   saveAssetAnalysis,

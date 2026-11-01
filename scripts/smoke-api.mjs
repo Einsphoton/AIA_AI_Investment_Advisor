@@ -547,6 +547,41 @@ try {
     `hasApiKey=${settingsAfter.json?.hasApiKey} masked=${settingsAfter.json?.apiKeyMasked}`,
   );
 
+  /* ── 经济危机预测（危机雷达）：只读契约 + 降级语义 ─────────────────────── */
+  const crisis = await call('GET', '/api/crisis');
+  check(
+    'GET /api/crisis 返回 latest/history/trend 契约',
+    crisis.status === 200 &&
+      crisis.json !== null &&
+      'latest' in crisis.json &&
+      Array.isArray(crisis.json.history) &&
+      Array.isArray(crisis.json.trend) &&
+      Array.isArray(crisis.json.warnings),
+    `status=${crisis.status} body=${crisis.text.slice(0, 160)}`,
+  );
+  const crisisMissing = await call('GET', '/api/crisis/not-a-real-id');
+  check('GET /api/crisis/:id 未知 id 返回 404', crisisMissing.status === 404, `status=${crisisMissing.status}`);
+  const crisisDeleteMissing = await call('DELETE', '/api/crisis/not-a-real-id');
+  check('DELETE /api/crisis/:id 未知 id 返回 404', crisisDeleteMissing.status === 404, `status=${crisisDeleteMissing.status}`);
+  // 实时快照：上游失败必须降级为 200 + 中性空快照（绝不 500、绝不伪装成 0 风险）。
+  const crisisSnapshot = await call('GET', '/api/crisis/snapshot');
+  check(
+    'GET /api/crisis/snapshot 返回 0-100 风险分与阶段（失败降级为 200）',
+    crisisSnapshot.status === 200 &&
+      typeof crisisSnapshot.json?.score === 'number' &&
+      crisisSnapshot.json.score >= 0 &&
+      crisisSnapshot.json.score <= 100 &&
+      typeof crisisSnapshot.json?.regime === 'string' &&
+      Array.isArray(crisisSnapshot.json.warnings),
+    `status=${crisisSnapshot.status} score=${crisisSnapshot.json?.score} body=${crisisSnapshot.text.slice(0, 160)}`,
+  );
+  const dashboardWithCrisis = await call('GET', '/api/dashboard');
+  check(
+    'Dashboard 含 crisis 卡（未评估为 null，不报错）',
+    dashboardWithCrisis.status === 200 && 'crisis' in (dashboardWithCrisis.json ?? {}),
+    `status=${dashboardWithCrisis.status} crisis=${JSON.stringify(dashboardWithCrisis.json?.crisis)}`,
+  );
+
   /* ── 一键清除（设置页「危险操作」）：放最后，避免影响上面的数据断言 ────── */
   const clearedAll = await call('POST', '/api/backup/clear', {});
   check(

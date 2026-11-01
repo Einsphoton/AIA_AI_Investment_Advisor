@@ -43,8 +43,10 @@ AIInvestmentAdvisor/
 │   │   ├── db/{schema.ts,repo.ts,util.ts}
 │   │   ├── datasources/{types.ts,http.ts,registry.ts,eastmoney.ts,tencent.ts,fund.ts,macro.ts,news.ts,websearch.ts,keyed.ts,ipo.ts}
 │   │   ├── agent/{loop.ts,llm.ts,tools.ts,prompts.ts,runtime.ts,budget.ts,positions.ts}
-│   │   ├── services/{portfolio.ts,analytics.ts,briefing.ts,advice.ts,ipo.ts,scheduler.ts,auto-retry.ts,backup.ts,fx.ts}
-│   │   └── routes/{index.ts,sse.ts,settings.ts,assets.ts,watchlist.ts,ipo.ts,advice.ts,dashboard.ts,market.ts,chat.ts,agent.ts,backup.ts}
+│   │   ├── services/{portfolio.ts,analytics.ts,briefing.ts,advice.ts,ipo.ts,scheduler.ts,auto-retry.ts,backup.ts,fx.ts,
+│   │   │            crisis.ts,crisis-pipeline.ts,crisis-store.ts,options-settlement.ts}
+│   │   └── routes/{index.ts,sse.ts,settings.ts,assets.ts,watchlist.ts,ipo.ts,advice.ts,dashboard.ts,market.ts,chat.ts,agent.ts,backup.ts,
+│   │                crisis.ts,options.ts}
 │   └── test/*.test.ts          # node:test（由 scripts/run-tests.mjs 同进程执行）
 └── packages/web/
     ├── rollup.config.mjs index.html
@@ -53,7 +55,7 @@ AIInvestmentAdvisor/
         ├── main.tsx App.tsx styles.css format.ts
         ├── api/{client.ts,sse.ts,hooks.ts,agentActivity.tsx,agentMetrics.ts}
         ├── components/{Layout.tsx,ui.tsx,AgentActivityDock.tsx,RunTimeline.tsx,InstrumentDetailSections.tsx,charts/*,markdown/*}
-        └── pages/{Dashboard,Assets,Watchlist,Advice,Ipo,Chat,Settings}.tsx + 各页面子组件
+        └── pages/{Dashboard,Assets,Watchlist,Crisis,Advice,Ipo,Options,Chat,Settings}.tsx + 各页面子组件
 ```
 
 ### 写入边界（并行开发互不重叠）
@@ -65,6 +67,7 @@ AIInvestmentAdvisor/
 | `agent-engine` | `packages/server/src/agent/**`、`datasources/**`（含 `ipo.ts`）、`services/{analytics,briefing,advice,ipo,scheduler}.ts`、`routes/{agent,chat,market,ipo}.ts` |
 | `web-core-pages` | `packages/web/src/pages/{Dashboard,Assets}.tsx` |
 | `web-ai-pages` | `packages/web/src/pages/{Watchlist,Advice,Ipo,IpoDetailDialog,IpoAddDialog,ipoView,Chat,Settings}.tsx`（`ipoView.ts` 是打新展示口径：建议配色与胜率/预期收益格式化，三个页面共用一份，避免各写各的） |
+| `crisis`（危机预测，2026-10） | `packages/server/src/services/{crisis,crisis-pipeline,crisis-store}.ts`、`routes/crisis.ts`、`packages/web/src/pages/{Crisis.tsx,crisisView.ts}`；数据层（`db/**`、`routes/dashboard.ts`、`services/backup.ts`）与 Agent 侧（`agent/**`、`routes/agent.ts`、`services/{advice,schedule,auto-retry}.ts`）分别归 `server-core` / `agent-engine` 的既有边界 |
 
 > 任何跨边界修改必须先通知 Lead；共享类型只能由 Lead 修改。
 
@@ -138,7 +141,17 @@ ipo_subscriptions(id TEXT PRIMARY KEY, offer_uid TEXT NOT NULL UNIQUE, market TE
                   allotted_at TEXT, asset_id TEXT, transaction_id TEXT /*指向打新写入的那笔流水*/,
                   note TEXT, created_at TEXT, updated_at TEXT)
 
-kv(key TEXT PRIMARY KEY, value TEXT)          -- 运行时缓存（FX 汇率、最近简报指针等）
+kv(key TEXT PRIMARY KEY, value TEXT)          -- 运行时缓存（FX 汇率、最近简报指针、危机快照等）
+
+crisis_assessments(id TEXT PRIMARY KEY, run_id TEXT, created_at TEXT, title TEXT,
+                   score REAL, regime TEXT, probability REAL,
+                   prediction TEXT /*Markdown 正文*/,
+                   snapshot TEXT /*JSON：写作时冻结的 CrisisSnapshot，可复盘*/,
+                   scenarios TEXT /*JSON*/, transmission TEXT /*JSON*/, measures TEXT /*JSON*/,
+                   confidence REAL, sources TEXT /*JSON*/, warnings TEXT /*JSON*/,
+                   next_review_at TEXT)
+                   -- 危机评估是历史事实：每次 AI 运行 append 一行，没有 UPDATE 接口；
+                   -- 趋势/较上次变化都从这张表推导（created_at DESC 索引）
 ```
 
 > `ipo_subscriptions.offer_uid` 与 `ipo_offers.uid` 按值关联（不是外键），删除标的一并删登记
@@ -196,22 +209,25 @@ run(session, systemPrompt, userGoal)
 | `list_ipo_offers` / `get_ipo_offer` / `get_ipo_prospectus` | **打新只读**：在招新股列表 / 单只详情 / 取招股书正文（外部内容，走不可信围栏 + 审计） |
 | `save_ipo_analysis` | **打新写入**（`requiresWrite='ipo'`）：写 `advice`/`verdict`/`verdictReason`/`suggestedShares`/`winProbability`/`expectedReturn`/`qualityScore`，校验建议股数是每手整数倍且不超过申购上限，并要求**胜率、预期收益、一句话理由必填且 `advice` 正文里能读到前两个数**；还校验**结论自洽**（`subscribe` 需 ≥1 手且胜率 ≥50%、预期收益 >0；`neutral`/`avoid` 股数必须为 0；胜率 ≥60% 且预期为正时不得判 `avoid`），否则驳回（见 `docs/API.md §12.1`） |
 | `record_ipo_subscription` / `record_ipo_allotment` | **打新写入**：登记「我申购了 N 股」/「我中了 N 股」；后者自动建资产 + 写 `source='ipo'` 的买入流水（修正语义由服务层保证） |
+| `get_crisis_indicators` | **危机只读**：取确定性危机快照（优先 kv 缓存，`refresh` 强制重算；compute 失败但有旧缓存时返回 `stale:true` + 告警，而不是让模型瞎猜） |
+| `save_crisis_assessment` | **危机写入**（`requiresWrite='crisis'`，`kinds:['crisis-analysis','chat','custom']`）：写一条危机评估。机械校验情景 2–4 档且概率合计 1±0.1、传导 1–5 条、措施 3–12 条（category/priority/trigger 枚举与阈值范围）；**`snapshot`/`score`/`regime` 由服务端快照覆盖，`measures[].active` 由 `evaluateMeasureTriggers` 按当前快照重算，`runId` 取本次 run** —— 模型改不了分数 |
 | `delete_watch_item` | **系统工具（`systemOnly`，不发给模型）**：按淘汰规则真正删除已退役标的 |
 
-### 4.3 五条流水线（对应 UI 按钮）
+### 4.3 六条流水线（对应 UI 按钮）
 
 1. **AI 资产分析**（`POST /api/assets/analyze`）：逐个持仓 → 并行抓取行情/K线/基本面/**财报三表（4 期）**/基金详情/分红/新闻 → LLM 深度分析（必含财报跨期趋势）→ 写回 `ai_summary` → 汇总成组合简报（Dashboard 第四板块）。
 2. **AI 标的分析**（`POST /api/watchlist/analyze`）：按投资性格从信息源搜索候选 → 初筛（代码/流动性/匹配度）→ 深度分析 → `upsert_watch_item`（含优质评估、目标价、预期收益、逻辑）→ 同时刷新既有标的的估值与结论。
-3. **AI 打新分析**（`POST /api/ipo/analyze`，2026-10 新增）：先 `refreshIpoOffers` 抓三地新股 → 对每只在招标的（默认 8 只）组装「发行要素 + 中签率/超购 + 一手入场费推算 + 用户登记 + 当月预算 + 宏观快照」简报 → LLM 按六段框架（发行与估值 / 招股书要点 / 基本面与财务 / 宏观与微观 / 国际与政商环境 / 打新策略与预算联动）分析 → `save_ipo_analysis` 写回结论（**必须含胜率、预期收益与一句话理由**；`verdict` 表达「本期该不该打」，预算不足但标的不差时判 `neutral` 并写明缺口）。**结论不写 `advice` 表**：建议确认会直接写资产，而「建议申购」是尚未成交的标的，语义不同（见 `docs/API.md §6/§12`）。
-4. **AI 期权卖权**（`POST /api/options/analyze`，2026-10 新增）：先确定性取数（持仓里的港股/美股股票作为覆盖式卖 Call 的担保、设置里的各市场可用现金、逐标的期权链的预筛 top N 候选与数据口径）→ 组装目标（首要目标是**安全收权利金**；标的明显划算才用现金担保卖 Put 收股；卖 Call 必须结合实际持股）→ LLM 用 `list_option_chain` / `screen_option_candidates` 现取明细 → 逐条 `create_option_advice` 落 `advice` 表（`instrument='option'`）。**空集不是错误**：没有可卖标的也会落一条 run 并在总结里说明原因。
+3. **AI 经济危机预测**（`POST /api/crisis/analyze`，2026-10 新增）：**先确定性取数**——`services/crisis.ts` 用零 Key 宏观报表（PMI/CPI/PPI/GDP/货币供应/LPR）+ 三个市场代理指数日线 + 全球指数当日涨跌，算出 18 条信号的 `risk`、维度权重归一后的 0–100 风险分、四档阶段与 6 个月概率（口径见 `docs/API.md §14.1`）→ 把**冻结快照** + 用户真实持仓敞口 + 当月预算 + 投资性格 + 上一次评估交给 LLM（六段框架写危机预测正文、2–4 档情景合计 100%、传导路径、组合冲击与 3–12 条措施）→ `save_crisis_assessment` 落库，**分数/阶段/概率/`active` 由服务端覆盖**。快照失败不抛：降级为中性 50 分空快照并强制模型写明「数据缺失」，评估仍会落库（历史可见）。阶段排在打新与建议之前，建议阶段因此能读到本轮刚写入的风险档位。
+4. **AI 打新分析**（`POST /api/ipo/analyze`，2026-10 新增）：先 `refreshIpoOffers` 抓三地新股 → 对每只在招标的（默认 8 只）组装「发行要素 + 中签率/超购 + 一手入场费推算 + 用户登记 + 当月预算 + 宏观快照」简报 → LLM 按六段框架（发行与估值 / 招股书要点 / 基本面与财务 / 宏观与微观 / 国际与政商环境 / 打新策略与预算联动）分析 → `save_ipo_analysis` 写回结论（**必须含胜率、预期收益与一句话理由**；`verdict` 表达「本期该不该打」，预算不足但标的不差时判 `neutral` 并写明缺口）。**结论不写 `advice` 表**：建议确认会直接写资产，而「建议申购」是尚未成交的标的，语义不同（见 `docs/API.md §6/§12`）。
+5. **AI 期权卖权**（`POST /api/options/analyze`，2026-10 新增）：先确定性取数（持仓里的港股/美股股票作为覆盖式卖 Call 的担保、设置里的各市场可用现金、逐标的期权链的预筛 top N 候选与数据口径）→ 组装目标（首要目标是**安全收权利金**；标的明显划算才用现金担保卖 Put 收股；卖 Call 必须结合实际持股）→ LLM 用 `list_option_chain` / `screen_option_candidates` 现取明细 → 逐条 `create_option_advice` 落 `advice` 表（`instrument='option'`）。**空集不是错误**：没有可卖标的也会落一条 run 并在总结里说明原因。
 
    **可分析范围 = 持股 ∪ 现金**（`optionAdviceScope`）：覆盖式卖 Call 的担保物是**持股**，现金担保卖 Put 的担保物是**现金**，两者任一存在就有可分析范围。只有「没有港股/美股持股 **且** 各市场现金都是 0」才算没有担保物（此时目标里会写清缺的是哪一种担保物）。账户没有持股但填了现金时，阶段从**观察池**（在池的港股/美股股票与 ETF，按优质分排序、每市场最多 2 个）取标的预筛 `cash_secured_put` 候选 —— **卖 Put 不需要先持股**。预取并发 2 条，且 `POST /api/options/analyze` 要等预取完才返回 `runId`（期权链很重：港股每日报告 ≈ 6.7MB、约 30–60s；CBOE 单请求可达数分钟），期间按钮在转、进度见「活动」页。
    `screen_option_candidates` 对每个候选返回服务端算好的 `maxContracts`（卖 Put = 可用现金 ÷ (行权价 × 乘数)，卖 Call = 持股 ÷ 乘数，上限 50）：模型默认只卖 1 张，实际张数必须由这个数字决定，否则权利金收入会被严重低估（这条曾导致模型以「每张只有几十港元」为由放弃整个策略）。
-5. **AI 投资建议**（`POST /api/advice/generate`）：先跑 1、2、3、4 → 结合持仓、预算、性格、在招新股与**已在手的期权担保占用** → 生成买/卖股票建议（`create_advice`）→ 写入 `advice` 表，`status=pending`。期权阶段排在股票建议之前，正是为了让股票建议看到被卖 Put 占用的现金，避免同一笔钱被两条建议重复使用。
+6. **AI 投资建议**（`POST /api/advice/generate`）：先跑 1–5（含经济危机预测）→ 结合持仓、预算、性格、在招新股、**已在手的期权担保占用与最新危机风险档位** → 生成买/卖股票建议（`create_advice`）→ 写入 `advice` 表，`status=pending`。期权阶段排在股票建议之前，正是为了让股票建议看到被卖 Put 占用的现金，避免同一笔钱被两条建议重复使用。
 
-五条流水线共用同一个 Loop 与工具集，仅系统提示词与目标不同（`DEFAULT_WRITES` 按 kind 限定可写域，
-如 `ipo-analysis` 只能写 `ipo`，`option-advice` 只能写 `advice`）；调度器（interval/daily）的每个任务可选
-开关四个步骤，复用 `POST /api/agent/run-now` 的同一套流程。**期权卖权没有独立的定时开关**：它跟随
+六条流水线共用同一个 Loop 与工具集，仅系统提示词与目标不同（`DEFAULT_WRITES` 按 kind 限定可写域，
+如 `ipo-analysis` 只能写 `ipo`，`option-advice` 只能写 `advice`，`crisis-analysis` 只能写 `crisis`）；调度器（interval/daily）的每个任务可选
+开关五个步骤（资产 / 标的 / 打新 / 投资建议，以及**危机预测——可选、缺省关闭**），复用 `POST /api/agent/run-now` 的同一套流程。**期权卖权没有独立的定时开关**：它跟随
 「投资建议」步骤（`mergeTaskFlags` 里 `skipOption = !runAdvice`），另有全局总开关
 `settings.option.runWithPipeline`（设置页可关）——刻意只留一套口径，避免「设置关了但任务还在跑」的矛盾。
 
@@ -285,6 +301,7 @@ run(session, systemPrompt, userGoal)
 
 - **零 Key 优先**：默认链路 `东方财富 → 腾讯 → Yahoo/Stooq`；搜索默认 `Bing`（DDG 在部分网络被阻断）。设置里 pin 某个 provider 表示**优先**，不可用时自动降级到其它可用源（结果用 `sources`/`warnings` 标注实际来源）。
 - **降级可观测**：所有响应带 `sources` / `warnings`，UI 明确标注数据来源与缺失项，绝不静默给 0。汇率任一条腿取数失败即**整表回退**内置表，避免实时值与离线常量混用导致交叉汇率失真。
+- **危机预测：数由代码算，AI 只解释**：风险分 / 阶段 / 未来 6 个月概率由 `services/crisis.ts` 确定性计算（阈值是命名常量 + 注释，缺维度按剩余权重归一，缺数据只降覆盖度不拉低分数），模型只能用 `get_crisis_indicators` 引用快照写正文；`save_crisis_assessment` 落库时 `snapshot`/`score`/`regime`/`measures[].active`/`runId` **一律由服务端覆盖**。评估**只增不改**（每次运行一行，历史即当时的判断），删只删历史不影响其它数据；措施的执行边界写死为「股票 / ETF / 场外基金 + 卖出期权（覆盖式卖 Call、现金担保卖 Put）」，**禁止买 Put、开空、加杠杆、期货**——本应用无法执行的动作不写进建议。
 - **Agent 必须有据可依**：工具返回的数值才能进入结论；`save_asset_analysis` / `create_advice` 要求引用工具事实，提示词强制「无数据时说明数据缺失，不得编造」。
 - **可中断（P0-2 起为真取消）**：客户端断开或用户主动中断 → `AbortController` 贯穿到 `fetch`，**立刻停止**后续推理与工具调用（省 token）；已产生的部分结论写入 `run.summary`（`status='error'`、`error='已取消'`），**已提交的写入不回滚**；被中断或被轮次上限截断的 run 可用 `POST /api/agent/runs/:id/resume` 从持久化轨迹续跑。
 - **不落敏感数据（对外）**：`llm.apiKey` 与 `dataSources.*.apiKey` 只存本地 SQLite；HTTP 层永远只返回 `hasApiKey` + `apiKeyMasked`，导出的备份/快照同样剔除 Key。
@@ -301,7 +318,7 @@ run(session, systemPrompt, userGoal)
 - **详情弹窗用页签 + 折叠区分层**：AI 分析结论独立成页签（`Tabs`），体积大但不常看的财报放进默认收起的 `Disclosure`，避免弹窗被拉成一条长滚动。
 - **大字号统计卡必须能换行**：`StatCard` 是 25px 大字号，遇到「-1.6322亿CNY（2026中报）」这类长值会溢出边框；`.stat-value` / `.fin-highlight-value` 必须保留 `overflow-wrap: anywhere`（财报指标改用专用的 `fin-highlight` 卡片，把期间拆成单独一行）。
 - **响应式布局约定**：主内容区不设最大宽度（列表类直接铺满整行；区块类用 `repeat(auto-fit, minmax(min(100%, Npx), 1fr))` 随宽度增减列数）。改动 `styles.css` 时保留 ≥1700 / ≤1100 / ≤900 / ≤640 / ≤420 五档断点语义，并由 `render.test.tsx` 的布局契约用例守住「不再写死宽度」。
-- **AI 流水线互斥**：调度器 tick 与 5 条手动 SSE 入口（资产 / 标的 / 打新 / 建议 / run-now）共享同一把非阻塞锁（`services/pipeline-lock.ts`），同一时刻只跑一条流水线；锁被占用时手动入口立即 `error` + `run-finished(status="error")` + `done` 且不写库，tick 跳过本次。`/api/chat/*` 有意不在锁内（交互对话不应被长流水线阻塞），可能与该批次流水线并发写入 —— 单用户自托管场景可接受。
+- **AI 流水线互斥**：调度器 tick 与 6 条手动 SSE 入口（资产 / 标的 / 危机 / 打新 / 建议 / run-now）共享同一把非阻塞锁（`services/pipeline-lock.ts`），同一时刻只跑一条流水线；锁被占用时手动入口立即 `error` + `run-finished(status="error")` + `done` 且不写库，tick 跳过本次。`/api/chat/*` 有意不在锁内（交互对话不应被长流水线阻塞），可能与该批次流水线并发写入 —— 单用户自托管场景可接受。
 
 ## 6. 验证方式（详见 docs/VERIFY.md 与 docs/VERIFY-REPORT.md）
 

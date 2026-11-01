@@ -17,6 +17,7 @@ import { openSse } from './sse.js';
 import { NOT_CONFIGURED_MESSAGE } from '../agent/llm.js';
 import type { AgentRunRequest, AgentRuntime, LoggerLike } from '../types/agent.js';
 import { runAssetAnalysis, runIpoAnalysis, runWatchlistAnalysis, type PipelineContext } from '../services/analytics.js';
+import { runCrisisAnalysis } from '../services/crisis-pipeline.js';
 import { latestRunSummary, runFullPipeline } from '../services/advice.js';
 import { AUTO_RETRY_MAX_ATTEMPTS } from '../services/auto-retry.js';
 import { runExclusive } from '../services/pipeline-lock.js';
@@ -126,6 +127,8 @@ function parseKind(raw: unknown): AgentRunKind | undefined {
     'asset-analysis',
     'watchlist-analysis',
     'ipo-analysis',
+    // 危机预测阶段：独立 run kind，危机页的「运行历史」按它筛选。
+    'crisis-analysis',
     // 期权卖权阶段：独立 run kind，活动页可按它筛选（漏加会静默忽略 ?kind= 过滤）。
     'option-advice',
     'advice',
@@ -149,6 +152,11 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/ipo/analyze', async (request, reply) => {
     await streamPipeline(request, app, reply, 'manual:ipo-analysis', (context) => runIpoAnalysis(context));
+  });
+
+  // 经济危机预测：确定性快照 + AI 情景推演（独立 run kind `crisis-analysis`）。
+  app.post('/api/crisis/analyze', async (request, reply) => {
+    await streamPipeline(request, app, reply, 'manual:crisis-analysis', (context) => runCrisisAnalysis(context));
   });
 
   app.post('/api/advice/generate', async (request, reply) => {
@@ -220,5 +228,6 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/assets/analyze/last', async () => latestRunSummary(getRepo(), 'asset-analysis'));
   app.get('/api/watchlist/analyze/last', async () => latestRunSummary(getRepo(), 'watchlist-analysis'));
   app.get('/api/ipo/analyze/last', async () => latestRunSummary(getRepo(), 'ipo-analysis'));
+  app.get('/api/crisis/analyze/last', async () => latestRunSummary(getRepo(), 'crisis-analysis'));
   app.get('/api/advice/last', async () => latestRunSummary(getRepo(), 'advice'));
 }

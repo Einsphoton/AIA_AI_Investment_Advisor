@@ -12,6 +12,7 @@ import type {
   BudgetStatus,
   DashboardBriefing,
   DashboardCounts,
+  DashboardCrisis,
   DashboardPayload,
   DashboardPortfolio,
   DashboardSignals,
@@ -21,10 +22,12 @@ import type {
 
 import { getRepo, getScheduler } from '../registry.js';
 import type { StoredSettings, TxRow } from '../types/models.js';
+import type { Repo } from '../types/repo.js';
 import type { Scheduler } from '../types/agent.js';
 import { loadMarketBridge, localMonth, nowIso, parseJson, toNumber } from '../db/util.js';
 import { computeBudgetStatus, computePosition, summarizePortfolio, toAssetSummary } from '../services/portfolio.js';
 import { buildPortfolioPerformance, localDay } from '../services/performance.js';
+import { toDashboardCrisis } from '../services/crisis-store.js';
 import { enabledTasks, nextFireAt } from '../services/schedule.js';
 import { getFxRatesResult } from '../services/fx.js';
 import { getActiveScheduler } from '../services/scheduler.js';
@@ -86,6 +89,24 @@ function computePlan(settings: StoredSettings, lastRunAt: string | null): Schedu
       return { id: task.id, name: task.name, nextRunAt: new Date(at).toISOString() };
     })
     .sort((a, b) => a.nextRunAt.localeCompare(b.nextRunAt));
+}
+
+/**
+ * Dashboard「危机风险」小卡：读最近两次评估。
+ *
+ * 这是**附加信息**，读库/解析任何异常都必须降级成 null（小卡显示「尚未评估」），
+ * 绝不能让整个 Dashboard 500。`scoreChange` 用最近一次减上一次（正 = 风险上升）；
+ * 只有一次评估时为 null，不能拿 0 冒充「持平」。
+ */
+function readCrisisCard(repo: Repo): DashboardCrisis | null {
+  try {
+    const rows = repo.listCrisisAssessments({ limit: 2 });
+    const latest = rows[0];
+    if (!latest) return null;
+    return toDashboardCrisis(latest, rows[1] ?? null);
+  } catch {
+    return null;
+  }
 }
 
 function readBriefing(settings: StoredSettings): DashboardBriefing | null {
@@ -240,6 +261,7 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
       signals,
       budget,
       indices,
+      crisis: readCrisisCard(repo),
       updatedAt: nowIso(),
     };
     return payload;

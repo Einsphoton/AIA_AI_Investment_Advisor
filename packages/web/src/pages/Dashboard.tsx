@@ -11,7 +11,8 @@
  *
  * 指数单独走 /api/market/indices，失败静默降级（回退 DashboardPayload.indices）。
  * 工具栏「AI一键分析」走 POST /api/agent/run-now：在同一条 SSE 流里顺序跑
- * 资产分析 → 标的分析 → AI 投资建议（因此流内有多组 run-started/run-finished）。
+ * 资产分析 → 标的分析 → 经济危机预测 → 打新 → 期权卖权 → AI 投资建议
+ * （因此流内有多组 run-started/run-finished）。
  * 推理过程由全局右下角面板（AgentActivityDock）展示，不再占用页面空间。
  */
 import { Link } from 'react-router-dom';
@@ -20,11 +21,12 @@ import { MARKET_LABELS, MIN_ANNUALIZE_DAYS, REPORT_STYLE_MAP, PERSONA_MAP } from
 import { api } from '../api/client';
 import { useAgentActivity, useAgentRefresh } from '../api/agentActivity';
 import { useAsync } from '../api/hooks';
-import { fmtDateTime, fmtMoney, fmtNum, fmtPct, fmtPrice, fmtRelative, fmtShares, fmtSignedMoney, pnlClass } from '../format';
+import { fmtDate, fmtDateTime, fmtMoney, fmtNum, fmtPct, fmtPrice, fmtRelative, fmtShares, fmtSignedMoney, pnlClass } from '../format';
 import { Alert, Badge, Button, Card, Empty, ErrorAlert, Loading, MarketTag, ProgressBar, StatCard } from '../components/ui';
 import { InterruptedRunsAlert } from '../components/InterruptedRunsAlert';
 import { Sparkline } from '../components/charts/Sparkline';
 import { Markdown } from '../components/markdown/Markdown';
+import { formatProbability, formatScore, regimeGuidance, regimeLabel, regimeTone, scoreChangeText, scoreChangeTone } from './crisisView';
 
 /* ───────────────────────── 年化收益（第一行） ───────────────────────── */
 
@@ -102,7 +104,7 @@ export function DashboardPage() {
   // 指数失败不允许影响整页：catch 成空数组，页面回退到 dashboard payload 里的快照。
   const liveIndices = useAsync<Quote[]>(() => api.market.indices().catch(() => []), []);
 
-  // AI 一键分析 = 完整流水线（资产分析 → 标的分析 → 建议生成）；流由全局 Provider 持有，
+  // AI 一键分析 = 完整流水线（资产分析 → 标的分析 → 危机预测 → 打新 → 期权 → 建议生成）；流由全局 Provider 持有，
   // 切换页面不会中断，推理过程显示在右下角面板里。
   const { run, running } = useAgentActivity();
   useAgentRefresh(state.reload);
@@ -116,6 +118,9 @@ export function DashboardPage() {
   const perf = portfolio?.performance;
   const view = perf ? returnCardView(perf) : null;
   const indices = liveIndices.data && liveIndices.data.length > 0 ? liveIndices.data : payload?.indices ?? [];
+  // DashboardPayload.crisis 是可选字段：旧服务端没有它、或从未评估过，都按「尚未评估」渲染，
+  // 绝不能假设存在（否则滚动升级时整页崩在白屏）。
+  const crisis = payload?.crisis ?? null;
   const fxLines = portfolio
     ? Object.entries(portfolio.fxRates ?? {})
         .filter(([code]) => code.toUpperCase() !== portfolio.currency.toUpperCase())
@@ -150,7 +155,7 @@ export function DashboardPage() {
             variant="primary"
             loading={running}
             onClick={() => {
-              // 完整流水线：资产分析 → 标的分析 → AI 投资建议（同一条 SSE 流）。
+              // 完整流水线：资产分析 → 标的分析 → 经济危机预测 → 打新 → 期权卖权 → AI 投资建议（同一条 SSE 流）。
               run({ path: '/agent/run-now', title: 'AI 一键分析' });
             }}
           >
@@ -307,6 +312,79 @@ export function DashboardPage() {
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
+          </Card>
+
+          {/* ③-b 危机风险（可选字段：payload.crisis 为 undefined / null 时给「尚未评估」+ 入口）。
+              文案与 /crisis 页同口径（regimeLabel / formatProbability / scoreChangeText 共用）。 */}
+          <Card
+            className="mb-3 crisis-card"
+            title={
+              <span className="center gap-2">
+                危机风险
+                {crisis && (
+                  <span className={`crisis-regime crisis-regime-${regimeTone(crisis.regime)}`}>
+                    {regimeLabel(crisis.regime)}
+                  </span>
+                )}
+              </span>
+            }
+            actions={
+              <Link className="btn btn-sm btn-ghost" to="/crisis">
+                {crisis ? '查看危机预警' : '去运行危机预测'}
+              </Link>
+            }
+          >
+            {!crisis ? (
+              <Empty
+                title="尚未进行危机评估"
+                hint="运行一次「AI 经济危机预测」后，这里会显示风险阶段、风险分、进入衰退/危机的概率与已触发的应对措施。"
+                action={
+                  <Link className="btn btn-sm btn-primary" to="/crisis">
+                    去危机预警
+                  </Link>
+                }
+              />
+            ) : (
+              <div className="crisis-mini">
+                <div className="crisis-mini-score">
+                  <div className="tiny mute">综合风险分（0–100）</div>
+                  <div className="crisis-score crisis-score-sm">
+                    {formatScore(crisis.score)}
+                    <span className="crisis-score-unit">/100</span>
+                  </div>
+                  <div className="tiny mute">{regimeGuidance(crisis.regime)}</div>
+                </div>
+                <div className="grid-4">
+                  <StatCard
+                    label="AI 判断的 6 个月危机概率"
+                    value={formatProbability(crisis.probability)}
+                    sub={`评估于 ${fmtDateTime(crisis.createdAt)}`}
+                  />
+                  <StatCard
+                    label="风险分较上次"
+                    value={scoreChangeText(crisis.scoreChange)}
+                    tone={
+                      scoreChangeTone(crisis.scoreChange) === 'pos'
+                        ? 'pos'
+                        : scoreChangeTone(crisis.scoreChange) === 'neg'
+                          ? 'neg'
+                          : 'default'
+                    }
+                    sub={crisis.scoreChange == null ? '没有上一次评估可比' : '正数 = 风险上升'}
+                  />
+                  <StatCard
+                    label="已触发应对措施"
+                    value={crisis.activeMeasureCount}
+                    sub={`共 ${crisis.measureCount} 条 · 已触发的先执行`}
+                  />
+                  <StatCard
+                    label="下次复核"
+                    value={crisis.nextReviewAt ? fmtDate(crisis.nextReviewAt) : '未安排'}
+                    sub={crisis.title}
+                  />
+                </div>
               </div>
             )}
           </Card>

@@ -15,6 +15,7 @@ import { Layout } from './components/Layout';
 import { DashboardPage } from './pages/Dashboard';
 import { AssetsPage } from './pages/Assets';
 import { WatchlistPage } from './pages/Watchlist';
+import { CrisisPage } from './pages/Crisis';
 import { IpoPage } from './pages/Ipo';
 import { OptionsPage } from './pages/Options';
 import { FinancialComparePage } from './pages/FinancialCompare';
@@ -31,6 +32,8 @@ export function App() {
           <Route path="/" element={<DashboardPage />} />
           <Route path="/assets" element={<AssetsPage />} />
           <Route path="/watchlist" element={<WatchlistPage />} />
+          {/* 危机预警：确定性指标快照 + AI 情景推演与分档应对措施。 */}
+          <Route path="/crisis" element={<CrisisPage />} />
           <Route path="/ipo" element={<IpoPage />} />
           <Route path="/options" element={<OptionsPage />} />
           <Route path="/compare" element={<FinancialComparePage />} />

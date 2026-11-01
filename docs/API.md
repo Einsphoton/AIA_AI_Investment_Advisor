@@ -34,9 +34,9 @@ run-started  → ( step | progress | text | metrics | tool-call | tool-result | 
 > Anthropic 风格的 `cache_read_input_tokens`；并已钳制到不超过 `promptTokens`。
 > 前端把这些指标渲染在右下角可收起的全局推理面板里（`AgentActivityDock`）。
 
-> `POST /api/advice/generate` 与 `POST /api/agent/run-now` 会在**同一条流**里顺序跑三条流水线
-> （资产分析 → 标的分析 → 建议生成），因此流内会出现**多组** `run-started … run-finished`，
-> 最后统一以 `done` 收尾。客户端应按 `runId` 分组渲染。
+> `POST /api/advice/generate` 与 `POST /api/agent/run-now` 会在**同一条流**里顺序跑多条流水线
+> （资产分析 → 标的分析 → 经济危机预测 → 打新分析 → 期权卖权 → 建议生成），因此流内会出现**多组**
+> `run-started … run-finished`，最后统一以 `done` 收尾。客户端应按 `runId` 分组渲染。
 >
 > AI 写接口在**未配置 API Key** 时不会开始流，而是直接返回 HTTP 400 + JSON
 > `{"error":{"code":"NOT_CONFIGURED"}}`。
@@ -111,6 +111,7 @@ run-started  → ( step | progress | text | metrics | tool-call | tool-result | 
   - `counts` + `signals`：**第二板块**（持仓数量、资产数量、标的变化、新建议）
   - `topHoldings`：**第三板块**（按市值 Top5，`AssetSummary[]`，含 `spark` 缩略走势）
   - `briefing`：**第四板块**（AI 针对持仓的分析简报，`null` 表示尚未生成）
+  - `crisis`（`DashboardCrisis | null`）：**危机风险小卡**。读最近一次 `crisis_assessments`：`score`/`regime`/`probability`/`scoreChange`（相对上一次评估的分数差，正=风险上升，没有上一次则为 `null`）/`activeMeasures`（已触发措施数）/`assessedAt`/`nextReviewAt`/`id`。**尚未评估、或读库失败一律为 `null`**，绝不让 Dashboard 500
   - `budget`、`indices`：额外上下文
 
 ## 4. 我的资产（/api/assets）
@@ -282,9 +283,9 @@ run-started  → ( step | progress | text | metrics | tool-call | tool-result | 
 
 ### 9.1 AI 流水线互斥
 
-调度器的定时 tick 与 5 条手动 SSE 入口（`POST /api/assets/analyze`、`POST /api/watchlist/analyze`、
-`POST /api/ipo/analyze`、`POST /api/advice/generate`、`POST /api/agent/run-now`）共享同一把**非阻塞锁**
-（`packages/server/src/services/pipeline-lock.ts`）。同一时刻只允许**一条**流水线运行：
+调度器的定时 tick 与 6 条手动 SSE 入口（`POST /api/assets/analyze`、`POST /api/watchlist/analyze`、
+`POST /api/crisis/analyze`、`POST /api/ipo/analyze`、`POST /api/advice/generate`、`POST /api/agent/run-now`）
+共享同一把**非阻塞锁**（`packages/server/src/services/pipeline-lock.ts`）。同一时刻只允许**一条**流水线运行：
 
 - 锁被占用时，手动入口**立即**返回 `error`（消息含「已有 AI 流水线正在运行，请稍后再试」）
   + `run-finished(status="error")` + `done`，且**不写库、不新建 run**；
@@ -608,13 +609,119 @@ audit_log / pending_writes / kv`，返回逐表删除行数（`ClearDataResult`�
 3. 美股期权是**美式**，存在到期前被提前行权的可能；港股实物交割，公司行动（拆股/合股）会改变合约规格；
 4. 港股合约乘数只有核对过官方合约规格的标的才写进 `HK_OPTION_MULTIPLIERS`，其余按 100 估算并**明确 warning**。
 
-## 14. 前端路由
+## 14. 经济危机预测（/api/crisis）
+
+危机雷达页（`/crisis`）把「数」和「解释」明确分开：
+
+- **确定性快照**（`services/crisis.ts`）：零 Key 数据源 → 0–100 风险分、四档阶段、未来 6 个月概率；
+  同样的上游数据必然得到同样的分，可重建、可单测、可复盘；
+- **AI 评估**（`crisis-analysis` 流水线）：模型只能**引用**快照写危机预测正文、情景推演与应对措施，
+  写回 `crisis_assessments`。评估**只增不改**（每次运行一行），历史即「当时是怎么判断的」。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/crisis` | `CrisisPayload`：`{ latest, history, trend, warnings, updatedAt }`。`latest` 为完整 `CrisisAssessment` 或 `null`；`history`/`trend` 新→旧（默认 30 条，`CRISIS_HISTORY_LIMIT`） |
+| GET | `/api/crisis/snapshot?force=1` | `CrisisSnapshot`：实时确定性快照。默认读 `kv` 缓存（`CRISIS_SNAPSHOT_TTL_MS` = 30 分钟），`?force=1\|true\|yes` 强制重算；**上游/引擎失败仍返回 200**，内容为中性 50 分的空快照 + `warnings`（绝不 500、绝不伪装成 0 风险） |
+| GET | `/api/crisis/:id` | `CrisisAssessment`；未知 id → **404** |
+| DELETE | `/api/crisis/:id` | `{ ok: true, id }`；未知 id → **404**。评估是历史事实，没有「更新」接口 |
+| POST | `/api/crisis/analyze` | **SSE**：跑 `crisis-analysis` 阶段（先确定性预取快照 → 模型写评估）。与其它 AI 入口共用流水线锁；未配置 LLM → **400 `NOT_CONFIGURED`**（流不开始） |
+| GET | `/api/crisis/analyze/last` | 最近一次 `crisis-analysis` 的 run 摘要（与 `/api/{assets,watchlist,ipo}/analyze/last` 同形状） |
+
+### 14.1 风险分口径（确定性，AI 只能引用不能改写）
+
+维度与权重 `CRISIS_CATEGORY_WEIGHTS`：**growth 0.28 / inflation 0.14 / liquidity 0.18 / market 0.30 / global 0.10**。
+
+| 维度 | 指标 | 单位 | 风险映射（`risk ∈ [0,1]`，线性 clamp，阈值见 `services/crisis.ts` 顶部命名常量） |
+| --- | --- | --- | --- |
+| growth | 制造业 PMI | — | `(52 − PMI) / 8`（52→0，44→1；50 的荣枯线只给 0.25） |
+| growth | 非制造业 PMI | — | `(53 − PMI) / 8`（中枢比制造业高 1 点，阈值同步上移） |
+| growth | GDP 同比 | % | `(5 − yoy) / 5`（季度数据、天然滞后，只用于确认趋势） |
+| inflation | CPI 同比 | % | **双向**：`max((1 − cpi)/2, (cpi − 3)/2)`；[1%, 3%] 区间内不计风险 |
+| inflation | PPI 同比 | % | `(−ppi) / 6`（为负即工业品通缩） |
+| liquidity | M1-M2 剪刀差 | pct | `(−spread) / 8`（资金活化不足） |
+| liquidity | M2 同比 | % | `(7 − yoy) / 4` |
+| liquidity | LPR 1 年期 | % | `(lpr − 3.2) / 2.3`（利率反转 = 融资成本压力） |
+| market | 三个代理指数 × 回撤 / 20 日年化波动 / 200 日均线偏离 | % | 回撤 `(dd − 5)/25`；波动 `(vol − 15)/25`；MA200 `−dev/20` |
+| global | 境外主要指数当日平均涨跌 | % | `(−avg) / 3` |
+
+计算规则：
+
+1. 每条信号 `risk` 归一化到 0–1（越大越危险）；缺失信号的 `value = null`、`weight = 0`、`note` 写「数据缺失：<指标>——<原因>」；
+2. **维度风险** = 维度内**可用**信号按信号权重加权平均（缺失信号不参与分母）；
+3. **维度整体缺失时按剩余维度权重重新归一** —— 缺数据只降低覆盖度，绝不把分数拉向 0；
+4. `score = Σ(归一化维度权重 × 维度风险) × 100`（1 位小数）；每条 `signals[].contribution` 是其对总分的贡献（`Σ ≈ score`），`drivers` 取贡献最大的 3 条；
+5. 真实故障进 `warnings`（例如「宏观报表不可用」），**已知数据缺口**（社融无零 Key 上游、GDP 季度滞后、港美指数用 ETF 代理）进 `notes` —— 已知缺口不刷成报警。
+
+### 14.2 阶段与概率
+
+| `regime` | 分数区间（`CRISIS_THRESHOLDS`） | 操作基调（`CRISIS_REGIME_GUIDANCE`） |
+| --- | --- | --- |
+| `expansion` | `score < 35` | 正常配置，按纪律执行既定计划 |
+| `slowdown` | `35 ≤ score < 55` | 收紧新增仓位、提高现金比例、暂停加杠杆的动作 |
+| `contraction` | `55 ≤ score < 75` | 降低仓位、只留高质量资产、卖出期权收租替代裸多 |
+| `crisis` | `score ≥ 75` | 以保本与流动性为先，按已触发措施分批减仓 |
+
+`probability` 是「**未来 `CRISIS_HORIZON_MONTHS`（6）个月内进入衰退/危机**」的推算概率：
+`logistic((score − 52) / 9)`，钳制到 `[0.01, 0.95]`（52 分 ≈ 50%）。它是**同一套分数的单调映射**，
+不是独立模型，也不是精确预测——页面上必须和分数一起读。
+
+### 14.3 市场压力与代理
+
+市场压力用**日线收盘价**算回撤（距 1 年最高收盘）、20 日年化波动、200 日均线偏离。
+A 股用沪深 300 指数 `000300`；**港股/美股的上游指数序列实测不可用**（恒指接口 502、标普接口 404），
+改用本市场 ETF 代理：港股「盈富基金 `02800`」、美股「`SPY`」，对应 `CrisisIndexStress.proxy = true`，
+页面会打「代理」徽标——这是口径局限，不是 bug。
+
+### 14.4 评估内容与写入校验（`save_crisis_assessment`）
+
+写入工具 `save_crisis_assessment`（`requiresWrite='crisis'`，可用于 `crisis-analysis` / `chat` / `custom`）
+机械校验以下契约，任一不满足即驳回并给出中文字段级原因（模型重试即可，不落库）：
+
+| 字段 | 校验 |
+| --- | --- |
+| `title` | 8–80 字 |
+| `prediction` | Markdown 正文 ≥ 200 字且至少含 `##` 小节（六段框架见提示词） |
+| `probability` / `confidence` | **严格 0–1**（不做百分数自动换算，避免 60 被当成 6000%） |
+| `scenarios` | 2–4 档；每档 `label`/`description`/`portfolioImpact` 非空，`probability` 0–1，**合计 1 ± 0.1** |
+| `transmission` | 1–5 条传导路径 |
+| `measures` | **3–12 条**；`category ∈ cash\|position\|hedge\|allocation\|income\|watch\|discipline`，`priority ∈ 1\|2\|3`，`title ≥ 4` 字、`action ≥ 8` 字、`rationale` 非空；`trigger.kind ∈ immediate\|score_at_least\|drawdown_at_least\|manual`，`score_at_least`/`drawdown_at_least` 必须给 `threshold`（0–100），`market` 可选 `CN/HK/US` |
+| `nextReviewAt` | 可解析的时间（缺省视为不适用） |
+
+**服务端覆盖（模型说了不算）**：`snapshot` / `score` / `regime` 来自预取的确定性快照；
+`measures[].active` 由 `evaluateMeasureTriggers(measures, snapshot)` **按当前快照重新求值**；
+`runId` 取本次 run；`id` 服务端生成。措施一旦落库就成为「当时的判断」，之后分数变化不会回头改它，
+只会在下一次评估里体现。
+
+`assessment.probability` 是**模型给出的概率判断**（允许与快照的确定性概率不同，但提示词强制它必须同向，
+并在正文里解释「为什么分数低但概率高」这类偏离），因此页面上把两者分开标注：仪表盘里的
+`CrisisSnapshot.probability` 标为「推算概率」（确定性基准），评估卡片里的 `probability` 标为
+「AI 判断的 6 个月危机概率」。
+
+应对措施的**能力边界**写死在提示词里：只允许操作股票 / ETF / 场外基金与**卖出期权**
+（覆盖式卖 Call、现金担保卖 Put）；**禁止买 Put、开空、加杠杆、期货**等本应用无法执行的动作。
+
+### 14.5 与其它流水线、调度、备份的关系
+
+- **手动入口**：`POST /api/crisis/analyze`；「一键分析」（`POST /api/advice/generate`、`POST /api/agent/run-now`）
+  默认按 `asset → watchlist → crisis → ipo → option → advice` 顺序包含危机阶段，建议阶段会读本轮刚写入的风险档位；
+- **定时任务**：`ScheduleTask.runCrisisAnalysis` 是**可选开关，缺省 `false`**（老配置行为完全不变）；
+  `mergeTaskFlags` 用 `=== true` 判定，未勾选则不跑该阶段；自动续跑（§9.5）的 `skipCrisis` 与之同构。
+  注意：`isFlags` 对持久化在 `kv` 的续跑计划做**严格结构校验**，升级到含该字段的版本后，
+  升级前已在排队的旧计划会被丢弃**一次**（宁可丢一次自动续跑，也不拿半截 flags 去跑缺阶段的流水线）；
+- **备份/恢复/清空**：`crisis_assessments` 已纳入 `BackupPayload.crisisAssessments`（老备份缺该字段 = 空数组）
+  与 `ClearDataResult.crisisAssessments`；
+- **Dashboard**：`GET /api/dashboard` 的 `crisis` 卡（见 §3）；
+- **审计/实体事件**：`save_crisis_assessment` 是 `write` 级工具，走 §9.2 的工具策略与审批；
+  SSE `entity` 事件的 `entity='crisis'`，推理面板汇总显示「危机评估 +1」。
+
+## 15. 前端路由
 
 | 路径 | 页面 |
 | --- | --- |
 | `/` | Dashboard |
 | `/assets` | 我的资产 |
 | `/watchlist` | 我的标的 |
+| `/crisis` | 危机预警（确定性风险雷达 · AI 情景推演 · 分档应对措施 · 历史趋势） |
 | `/compare` | 财报对比（2-4 个标的并排看关键财务指标 + 三表明细） |
 | `/advice` | AI 投资建议 |
 | `/options` | 期权卖权（在手合约 · 权利金 · 到期结算） |

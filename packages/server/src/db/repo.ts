@@ -17,6 +17,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 import {
+  CRISIS_HISTORY_LIMIT,
+  CRISIS_HORIZON_MONTHS,
+  CRISIS_REGIMES,
+  CRISIS_THRESHOLDS,
   DEFAULT_BUDGET,
   DEFAULT_DATA_SOURCES,
   DEFAULT_ENFORCE_BUDGET,
@@ -36,6 +40,10 @@ import {
   type AdviceStatus,
   type ClearDataResult,
   type Creator,
+  type CrisisMeasure,
+  type CrisisRegime,
+  type CrisisScenario,
+  type CrisisSnapshot,
   type ImportMode,
   type ImportResult,
   type InstrumentType,
@@ -62,11 +70,13 @@ import type {
   AuditRow,
   ChatMessageRow,
   ChatSessionRow,
+  CrisisAssessmentRow,
   IpoOfferPatch,
   IpoOfferRow,
   IpoSubscriptionRow,
   NewAdvice,
   NewAsset,
+  NewCrisisAssessment,
   NewIpoOffer,
   NewIpoSubscription,
   NewOptionContract,
@@ -646,7 +656,91 @@ function toStringArray(value: unknown): string[] {
   } catch {
     return [];
   }
-}function mergeDataSources(
+}
+
+/* ── 经济危机评估：JSON 列容错解析 ───────────────────────────────────────── */
+
+const CRISIS_REGIME_SET = new Set<string>(CRISIS_REGIMES);
+
+function toCrisisRegime(value: unknown, fallback: CrisisRegime = 'expansion'): CrisisRegime {
+  const text = str(value);
+  return CRISIS_REGIME_SET.has(text) ? (text as CrisisRegime) : fallback;
+}
+
+/** 对象数组列（scenarios / measures）：坏 JSON → []，非对象条目丢弃。 */
+function toRecordArray<T>(value: unknown): T[] {
+  const parsed = Array.isArray(value) ? value : parseJson<unknown>(value);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter(
+    (item) => !!item && typeof item === 'object' && !Array.isArray(item),
+  ) as unknown as T[];
+}
+
+/**
+ * 指标快照（`crisis_assessments.snapshot`）解析。
+ *
+ * 快照是「当次评估冻结的读数」，坏 JSON / 缺关键字段时按**数据库冗余列**
+ * （score / regime / probability）降级成最小快照，而不是抛错或返回 `{}` ——
+ * 一条脏数据不该让整个危机页打不开，也不能让界面把缺失当 0 风险展示。
+ */
+function parseCrisisSnapshot(
+  value: unknown,
+  score: number,
+  regime: CrisisRegime,
+  probability: number,
+): CrisisSnapshot {
+  const parsed = typeof value === 'string' ? parseJson<unknown>(value) : value;
+  const raw = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  if (
+    raw &&
+    typeof raw.score === 'number' &&
+    typeof raw.probability === 'number' &&
+    typeof raw.regime === 'string' &&
+    Array.isArray(raw.signals) &&
+    Array.isArray(raw.indices)
+  ) {
+    return raw as unknown as CrisisSnapshot;
+  }
+  return {
+    asOf: raw && typeof raw.asOf === 'string' ? raw.asOf : '',
+    score,
+    regime,
+    probability,
+    horizonMonths: CRISIS_HORIZON_MONTHS,
+    drivers: [],
+    signals: [],
+    indices: [],
+    thresholds: CRISIS_THRESHOLDS,
+    warnings: ['指标快照 JSON 损坏或结构不完整：已按数据库冗余列降级（分数与阶段可用，明细缺失）'],
+    notes: [],
+  };
+}
+
+function rowToCrisisAssessment(row: Row): CrisisAssessmentRow {
+  const score = toNumber(row.score);
+  const regime = toCrisisRegime(row.regime);
+  const probability = toNumber(row.probability);
+  return {
+    id: str(row.id),
+    runId: nullableStr(row.run_id),
+    createdAt: str(row.created_at),
+    title: str(row.title),
+    snapshot: parseCrisisSnapshot(row.snapshot, score, regime, probability),
+    prediction: str(row.prediction),
+    probability,
+    scenarios: toRecordArray<CrisisScenario>(row.scenarios),
+    transmission: toStringArray(row.transmission),
+    measures: toRecordArray<CrisisMeasure>(row.measures),
+    confidence: toNumber(row.confidence),
+    sources: toStringArray(row.sources),
+    warnings: toStringArray(row.warnings),
+    nextReviewAt: nullableStr(row.next_review_at),
+    score,
+    regime,
+  };
+}
+
+function mergeDataSources(
   base: StoredSettings['dataSources'],
   patch?: Partial<StoredSettings['dataSources']> | null,
 ): StoredSettings['dataSources'] {
@@ -715,6 +809,8 @@ const CLEARED_TABLES = [
   'option_contracts',
   'ipo_subscriptions',
   'ipo_offers',
+  // 经济危机：历史评估属于用户数据，一键清除要一并删除并计数。
+  'crisis_assessments',
   'agent_steps',
   'agent_run_messages',
   'agent_runs',
@@ -1835,6 +1931,80 @@ class SqliteRepo implements Repo {
     return this.getOptionSettlement(id);
   }
 
+  /* ── 经济危机评估（历史事实：只增、只删，绝不更新） ────────────────────── */
+
+  /**
+   * 历史评估（新 → 旧）。
+   *
+   * 排序用 `created_at DESC, rowid DESC`：同一毫秒写入的多条评估（流水线批量写、
+   * 测试里构造相同时间戳）不能因为 SQLite 未定义顺序而抖动。
+   * `limit` 默认 `CRISIS_HISTORY_LIMIT`（30），上限 200 —— 趋势图与历史列表够用，
+   * 同时避免一次读回全部正文。导出/备份走 {@link exportCrisisAssessments}（不设限）。
+   */
+  listCrisisAssessments(filter: { limit?: number } = {}): CrisisAssessmentRow[] {
+    const requested = Math.trunc(toNumber(filter.limit, CRISIS_HISTORY_LIMIT));
+    const limit = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 200) : CRISIS_HISTORY_LIMIT;
+    return this.all('SELECT * FROM crisis_assessments ORDER BY created_at DESC, rowid DESC LIMIT ?', limit).map(
+      rowToCrisisAssessment,
+    );
+  }
+
+  getCrisisAssessment(id: string): CrisisAssessmentRow | undefined {
+    const row = this.get('SELECT * FROM crisis_assessments WHERE id = ?', id);
+    return row ? rowToCrisisAssessment(row) : undefined;
+  }
+
+  getLatestCrisisAssessment(): CrisisAssessmentRow | undefined {
+    const row = this.get('SELECT * FROM crisis_assessments ORDER BY created_at DESC, rowid DESC LIMIT 1');
+    return row ? rowToCrisisAssessment(row) : undefined;
+  }
+
+  createCrisisAssessment(input: NewCrisisAssessment): CrisisAssessmentRow {
+    const snapshot = input.snapshot as CrisisSnapshot | undefined;
+    // score / regime 缺省时从冻结快照回填：两者必须与快照同口径，否则历史趋势会与
+    // 复盘时看到的「当时读数」打架。
+    const score = input.score !== undefined ? toNumber(input.score, toNumber(snapshot?.score)) : toNumber(snapshot?.score);
+    const regime = input.regime !== undefined ? toCrisisRegime(input.regime) : toCrisisRegime(snapshot?.regime);
+    try {
+      this.run(
+        `INSERT INTO crisis_assessments (
+           id, run_id, created_at, title, score, regime, probability, prediction, snapshot, scenarios,
+           transmission, measures, confidence, sources, warnings, next_review_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        input.id,
+        input.runId ?? null,
+        input.createdAt ?? nowIso(),
+        input.title ?? '',
+        score,
+        regime,
+        toNumber(input.probability),
+        input.prediction ?? '',
+        stringifyJson(snapshot),
+        stringifyJson(input.scenarios ?? []),
+        stringifyJson(input.transmission ?? []),
+        stringifyJson(input.measures ?? []),
+        toNumber(input.confidence),
+        stringifyJson(input.sources ?? []),
+        stringifyJson(input.warnings ?? []),
+        input.nextReviewAt ?? null,
+      );
+    } catch (error) {
+      wrapDbError(error, `危机评估已存在：${input.id}`, '危机评估写入失败：关联记录缺失');
+    }
+    const created = this.getCrisisAssessment(input.id);
+    if (!created) throw new Error(`createCrisisAssessment: row ${input.id} disappeared after insert`);
+    return created;
+  }
+
+  deleteCrisisAssessment(id: string): boolean {
+    return this.run('DELETE FROM crisis_assessments WHERE id = ?', id).changes > 0;
+  }
+
+  /** 备份用：全量评估（不受列表默认 30 / 上限 200 的限制）。 */
+  private exportCrisisAssessments(): CrisisAssessmentRow[] {
+    return this.all('SELECT * FROM crisis_assessments ORDER BY created_at DESC, rowid DESC').map(rowToCrisisAssessment);
+  }
+
   /* ── agent runs ────────────────────────────────────────────────────────── */
 
   createRun(
@@ -2079,6 +2249,8 @@ class SqliteRepo implements Repo {
       // 期权卖权：合约与结算记录都要带上（否则恢复后持仓与到期结论全丢）。
       optionContracts: this.listOptionContracts({ status: 'all' }),
       optionSettlements: this.listOptionSettlements({ status: 'all' }),
+      // 经济危机：历史评估全量导出（含正文与冻结快照，复盘用）。
+      crisisAssessments: this.exportCrisisAssessments(),
     };
   }
 
@@ -2093,6 +2265,8 @@ class SqliteRepo implements Repo {
         ipoSubscriptions: 0,
         optionContracts: 0,
         optionSettlements: 0,
+        // 老备份没有 crisisAssessments 字段：缺失时按空数组处理，计数为 0。
+        crisisAssessments: 0,
         skipped: 0,
         mode,
       };
@@ -2107,6 +2281,8 @@ class SqliteRepo implements Repo {
         // 期权：先删结算再删合约（结算按 contract_id 关联）。
         this.run('DELETE FROM option_settlements');
         this.run('DELETE FROM option_contracts');
+        // 经济危机：评估之间没有关联，直接清空。
+        this.run('DELETE FROM crisis_assessments');
       }
 
       const knownAssetIds = new Set(this.all('SELECT id FROM assets').map((row) => str(row.id)));
@@ -2119,6 +2295,8 @@ class SqliteRepo implements Repo {
       const knownSubUids = new Set(this.all('SELECT offer_uid FROM ipo_subscriptions').map((row) => str(row.offer_uid)));
       const knownOptionContractIds = new Set(this.all('SELECT id FROM option_contracts').map((row) => str(row.id)));
       const knownSettlementIds = new Set(this.all('SELECT id FROM option_settlements').map((row) => str(row.id)));
+      // 危机评估只有 id 一个标识（每行就是一次独立的历史事实），按 id 去重即可。
+      const knownCrisisIds = new Set(this.all('SELECT id FROM crisis_assessments').map((row) => str(row.id)));
       // `contract_id` 是 UNIQUE：同一合约只能有一条结算，先按业务键去重再插入。
       const knownSettledContractIds = new Set(
         this.all('SELECT contract_id FROM option_settlements').map((row) => str(row.contract_id)),
@@ -2253,6 +2431,21 @@ class SqliteRepo implements Repo {
         }
       }
 
+      // 经济危机评估：按 id 去重；老备份没有这个字段 = 空数组（什么都不导）。
+      for (const item of bundle.crisisAssessments ?? []) {
+        if (!isValidCrisisAssessmentRow(item) || knownCrisisIds.has(item.id)) {
+          result.skipped += 1;
+          continue;
+        }
+        try {
+          this.insertCrisisAssessmentRow(item);
+          knownCrisisIds.add(item.id);
+          result.crisisAssessments = (result.crisisAssessments ?? 0) + 1;
+        } catch {
+          result.skipped += 1;
+        }
+      }
+
       return result;
     });
   }
@@ -2291,6 +2484,7 @@ class SqliteRepo implements Repo {
         ipoSubscriptions: counts.ipo_subscriptions,
         optionContracts: counts.option_contracts,
         optionSettlements: counts.option_settlements,
+        crisisAssessments: counts.crisis_assessments,
         runs: counts.agent_runs,
         steps: counts.agent_steps,
         runMessages: counts.agent_run_messages,
@@ -2424,6 +2618,28 @@ class SqliteRepo implements Repo {
       note: row.note,
     });
     this.run('UPDATE ipo_offers SET updated_at = ? WHERE id = ?', row.updatedAt ?? nowIso(), row.id);
+  }
+
+  /** 危机评估的整体插入（含正文、冻结快照与原始 `created_at`），用于备份恢复。 */
+  private insertCrisisAssessmentRow(row: CrisisAssessmentRow): void {
+    this.createCrisisAssessment({
+      id: row.id,
+      runId: row.runId,
+      createdAt: row.createdAt,
+      title: row.title,
+      snapshot: row.snapshot,
+      prediction: row.prediction,
+      probability: row.probability,
+      scenarios: row.scenarios,
+      transmission: row.transmission,
+      measures: row.measures,
+      confidence: row.confidence,
+      sources: row.sources,
+      warnings: row.warnings,
+      nextReviewAt: row.nextReviewAt,
+      score: row.score,
+      regime: row.regime,
+    });
   }
 
   /* ── helpers ───────────────────────────────────────────────────────────── */
@@ -2754,5 +2970,23 @@ function isValidOptionSettlementRow(row: OptionSettlementRow): boolean {
     Number.isFinite(row.itmAmount) &&
     Number.isFinite(row.itmPct) &&
     Number.isFinite(row.realizedPnl)
+  );
+}
+
+/**
+ * 危机评估行：导入时只需要「能定位 + 分数是数字 + 阶段合法」。
+ *
+ * 正文/快照的完整性由 `services/crisis-store.ts` 在映射阶段先做一次宽松归一化
+ * （坏 JSON 会被降级，而不是让整条记录进不了库），这里只拦真正的垃圾行。
+ */
+function isValidCrisisAssessmentRow(row: CrisisAssessmentRow): boolean {
+  return (
+    !!row &&
+    isNonEmpty(row.id) &&
+    isNonEmpty(row.createdAt) &&
+    CRISIS_REGIME_SET.has(row.regime) &&
+    Number.isFinite(row.score) &&
+    Number.isFinite(row.probability) &&
+    Number.isFinite(row.confidence)
   );
 }

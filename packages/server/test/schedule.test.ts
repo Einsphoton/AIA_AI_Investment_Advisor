@@ -92,6 +92,8 @@ test('步骤并集：多个任务同时到期时，某一步只要任一任务�
   assert.deepEqual(mergeTaskFlags([assetOnly, adviceOnly]), {
     skipAsset: false,
     skipWatchlist: true,
+    // 危机预测是可选步骤（runCrisisAnalysis 缺失 = 不跑），老配置行为不变。
+    skipCrisis: true,
     skipIpo: true,
     // 期权卖权没有独立的任务字段，跟随「投资建议」步骤（task-7 裁定）。
     skipOption: false,
@@ -100,6 +102,7 @@ test('步骤并集：多个任务同时到期时，某一步只要任一任务�
   assert.deepEqual(mergeTaskFlags([assetOnly]), {
     skipAsset: false,
     skipWatchlist: true,
+    skipCrisis: true,
     skipIpo: true,
     skipOption: true,
     skipAdvice: true,
@@ -108,6 +111,7 @@ test('步骤并集：多个任务同时到期时，某一步只要任一任务�
   assert.deepEqual(mergeTaskFlags([assetOnly, ipoOnly]), {
     skipAsset: false,
     skipWatchlist: true,
+    skipCrisis: true,
     skipIpo: false,
     skipOption: true,
     skipAdvice: true,
@@ -116,6 +120,7 @@ test('步骤并集：多个任务同时到期时，某一步只要任一任务�
   assert.deepEqual(mergeTaskFlags([]), {
     skipAsset: false,
     skipWatchlist: false,
+    skipCrisis: false,
     skipIpo: false,
     skipOption: false,
     skipAdvice: false,

@@ -309,6 +309,29 @@ export const SCHEMA_STATEMENTS: string[] = [
      updated_at TEXT NOT NULL
    )`,
 
+  /* ── 经济危机预测：历史评估（只增不改，每次 AI 分析新增一行） ─────────────── */
+  `CREATE TABLE IF NOT EXISTS crisis_assessments (
+     id TEXT PRIMARY KEY,
+     /* 产生这次评估的 agent run（手工/定时都走 run）。 */
+     run_id TEXT,
+     created_at TEXT NOT NULL,
+     title TEXT NOT NULL DEFAULT '',
+     /* 从 snapshot 派生的冗余列，便于列表/排序查询。 */
+     score REAL NOT NULL DEFAULT 0,
+     regime TEXT NOT NULL DEFAULT 'expansion',
+     probability REAL NOT NULL DEFAULT 0,
+     prediction TEXT NOT NULL DEFAULT '',
+     /* 冻结的确定性指标快照（JSON，写入时的读数，便于复盘）。 */
+     snapshot TEXT NOT NULL DEFAULT '{}',
+     scenarios TEXT NOT NULL DEFAULT '[]',
+     transmission TEXT NOT NULL DEFAULT '[]',
+     measures TEXT NOT NULL DEFAULT '[]',
+     confidence REAL NOT NULL DEFAULT 0,
+     sources TEXT NOT NULL DEFAULT '[]',
+     warnings TEXT NOT NULL DEFAULT '[]',
+     next_review_at TEXT
+   )`,
+
   `CREATE TABLE IF NOT EXISTS agent_runs (
      id TEXT PRIMARY KEY,
      kind TEXT NOT NULL,
@@ -435,6 +458,8 @@ export const INDEX_STATEMENTS: string[] = [
   'CREATE INDEX IF NOT EXISTS idx_option_contracts_market ON option_contracts(market, opened_at DESC)',
   'CREATE INDEX IF NOT EXISTS idx_option_settlements_status ON option_settlements(status, expiry)',
   'CREATE INDEX IF NOT EXISTS idx_option_settlements_expiry ON option_settlements(expiry)',
+  /* 经济危机：列表/趋势/最近一次都按 created_at 倒序取。 */
+  'CREATE INDEX IF NOT EXISTS idx_crisis_assessments_created ON crisis_assessments(created_at DESC)',
 ];
 
 /** Applies pragmas, creates missing tables/columns/indexes. Idempotent. */

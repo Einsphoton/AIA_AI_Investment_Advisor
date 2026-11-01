@@ -21,6 +21,31 @@ import { useToast } from '../components/ui';
 export type { AgentEntityEvent } from './hooks';
 export type AgentEntityHandler = (event: AgentEntityEvent) => void;
 
+/* ─────────────────────── SSE entity 事件文案 ─────────────────────── */
+
+/**
+ * agent 写入事件（SSE `entity`）里的实体名 → 中文文案。
+ *
+ * 推理面板收尾时会把一次运行写了什么汇总成「写入：资产 +2 · 危机评估 +1」，
+ * 那里用的就是这份口径；页面自己的提示文案也应复用，避免同一实体在不同地方叫不同名字。
+ * 新增写入域（例如 crisis / option）时先补这里，再补 `api/agentMetrics.ts` 的消费方。
+ */
+export const AGENT_ENTITY_LABELS: Record<string, string> = {
+  asset: '资产',
+  watchlist: '标的',
+  advice: '建议',
+  briefing: '简报',
+  settings: '设置',
+  ipo: '打新',
+  option: '期权',
+  crisis: '危机评估',
+};
+
+/** 实体名 → 中文；未知实体原样返回（绝不显示 undefined）。 */
+export function agentEntityLabel(entity: string): string {
+  return AGENT_ENTITY_LABELS[entity] ?? entity;
+}
+
 export interface AgentRunRequest {
   /** SSE endpoint below `/api`, e.g. `/agent/run-now`. */
   path: string;

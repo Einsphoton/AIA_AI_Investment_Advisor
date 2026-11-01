@@ -120,7 +120,13 @@ export function fmtCacheHitRate(rate: number | null | undefined): string {
   return `${(Math.max(0, Math.min(1, rate)) * 100).toFixed(1)}%`;
 }
 
-/** Human summary of what a finished stream wrote, e.g. `资产 ×3 · 标的 +2`. */
+/**
+ * Human summary of what a finished stream wrote, e.g. `资产 ×3 · 标的 +2`.
+ *
+ * 实体文案与 `api/agentActivity.tsx` 的 `AGENT_ENTITY_LABELS` **必须保持一致**：
+ * 那边给推理面板/页面提示用，这里给收尾汇总用。新增写入域（ipo / option / crisis…）
+ * 时两处一起补，否则面板会把实体显示成英文标识。
+ */
 export function summarizeEntities(entities: { action: string; entity: string; label: string }[]): string[] {
   const LABELS: Record<string, string> = {
     asset: '资产',
@@ -128,6 +134,9 @@ export function summarizeEntities(entities: { action: string; entity: string; la
     advice: '建议',
     briefing: '简报',
     settings: '设置',
+    ipo: '打新',
+    option: '期权',
+    crisis: '危机评估',
   };
   const MARK: Record<string, string> = { created: '+', updated: '~', deleted: '-' };
   const counts = new Map<string, number>();

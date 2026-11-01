@@ -66,8 +66,11 @@ const DEFAULT_WRITES: Record<string, AllowWrite[]> = {
   // 期权卖权：复用 advice 写域写「待确认卖权建议」（advice 表已加 instrument/option_plan），
   // 不新开写域——确认成交走 /api/advice/:id/confirm-option，由用户在前端触发。
   'option-advice': ['advice'],
+  // 经济危机预测：写入一次评估（crisis_assessments 只增不改；快照/分数/active 由服务端覆盖）。
+  'crisis-analysis': ['crisis'],
   advice: ['advice', 'briefing'],
-  chat: ['asset', 'watchlist', 'advice', 'briefing'],
+  // Chat 里用户明确要求时也可以写一次危机评估（同样只增不改、快照与 active 服务端覆盖）。
+  chat: ['asset', 'watchlist', 'advice', 'briefing', 'crisis'],
   scheduled: ['asset', 'watchlist', 'advice', 'briefing', 'ipo'],
   custom: [],
 };

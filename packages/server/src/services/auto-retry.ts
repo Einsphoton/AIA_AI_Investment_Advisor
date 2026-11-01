@@ -196,6 +196,8 @@ export function kindsForFlags(flags: PipelineStepFlags): AgentRunKind[] {
   const kinds: AgentRunKind[] = [];
   if (!flags.skipAsset) kinds.push('asset-analysis');
   if (!flags.skipWatchlist) kinds.push('watchlist-analysis');
+  // 顺序与 runFullPipeline 一致：asset → watchlist → crisis → ipo → option → advice。
+  if (!flags.skipCrisis) kinds.push('crisis-analysis');
   if (!flags.skipIpo) kinds.push('ipo-analysis');
   if (!flags.skipOption) kinds.push('option-advice');
   if (!flags.skipAdvice) kinds.push('advice');
@@ -206,6 +208,7 @@ export function kindsForFlags(flags: PipelineStepFlags): AgentRunKind[] {
 const KIND_SKIP_FIELD: Record<AgentRunKind, keyof PipelineStepFlags> = {
   'asset-analysis': 'skipAsset',
   'watchlist-analysis': 'skipWatchlist',
+  'crisis-analysis': 'skipCrisis',
   'ipo-analysis': 'skipIpo',
   'option-advice': 'skipOption',
   advice: 'skipAdvice',
@@ -229,7 +232,14 @@ export function skipFlagsFor(
 
 /** 这组开关里是否还有阶段要跑。 */
 export function hasAnyStep(flags: PipelineStepFlags): boolean {
-  return !flags.skipAsset || !flags.skipWatchlist || !flags.skipIpo || !flags.skipOption || !flags.skipAdvice;
+  return (
+    !flags.skipAsset ||
+    !flags.skipWatchlist ||
+    !flags.skipCrisis ||
+    !flags.skipIpo ||
+    !flags.skipOption ||
+    !flags.skipAdvice
+  );
 }
 
 /** 面向日志/界面的一句话描述。 */
@@ -248,9 +258,12 @@ function isStringArray(value: unknown): value is string[] {
 function isFlags(value: unknown): value is PipelineStepFlags {
   if (!value || typeof value !== 'object') return false;
   const record = value as Record<string, unknown>;
+  // 严格校验每个开关：持久化在 kv 里的续跑任务若结构不符就丢弃（宁可丢一次自动续跑，
+  // 也不要拿着半截 flags 去跑一条缺阶段的流水线）。
   return (
     typeof record.skipAsset === 'boolean' &&
     typeof record.skipWatchlist === 'boolean' &&
+    typeof record.skipCrisis === 'boolean' &&
     typeof record.skipIpo === 'boolean' &&
     typeof record.skipOption === 'boolean' &&
     typeof record.skipAdvice === 'boolean'

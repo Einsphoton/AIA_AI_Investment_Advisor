@@ -27,6 +27,7 @@ function stepsShort(task: ScheduleTaskDraft): string {
   if (task.runAssetAnalysis) steps.push('资产');
   if (task.runWatchlistAnalysis) steps.push('标的');
   if (task.runIpoAnalysis) steps.push('打新');
+  if (task.runCrisisAnalysis) steps.push('危机');
   if (task.runAdvice) steps.push('建议');
   return steps.length > 0 ? steps.join('·') : '未选步骤';
 }
@@ -197,11 +198,23 @@ export function SchedulesCard(props: {
                         label={<span className="tiny" title="刷新 A股/港股/美股新股信息，并让 AI 给出是否申购的结论">打新分析</span>}
                       />
                       <Checkbox
+                        checked={task.runCrisisAnalysis}
+                        onChange={(checked) => update(task.id, { runCrisisAnalysis: checked })}
+                        label={
+                          <span
+                            className="tiny"
+                            title="经济危机预测：先确定性计算宏观与市场压力指标，再由 AI 写情景推演与应对措施；依赖 LLM，但比资产/标的分析轻量"
+                          >
+                            经济危机预测
+                          </span>
+                        }
+                      />
+                      <Checkbox
                         checked={task.runAdvice}
                         onChange={(checked) => update(task.id, { runAdvice: checked })}
                         label={<span className="tiny">投资建议</span>}
                       />
-                      <span className="tiny mute">（四个都不选无法保存）</span>
+                      <span className="tiny mute">（至少选一个步骤）</span>
                     </div>
                   </div>
                 )}

@@ -278,36 +278,51 @@ test('retryDelayMs：±15% 抖动有界（random=0 下限、random=1 上限）',
   }
 });
 
-test('kindsForFlags：五个步骤开关 → 五个 run kind（启动自愈按它筛选被中断的 run）', () => {
-  const all = { skipAsset: false, skipWatchlist: false, skipIpo: false, skipOption: false, skipAdvice: false };
+test('kindsForFlags：六个步骤开关 → 六个 run kind（启动自愈按它筛选被中断的 run）', () => {
+  const all = {
+    skipAsset: false,
+    skipWatchlist: false,
+    skipCrisis: false,
+    skipIpo: false,
+    skipOption: false,
+    skipAdvice: false,
+  };
   assert.deepEqual(kindsForFlags(all), [
     'asset-analysis',
     'watchlist-analysis',
+    'crisis-analysis',
     'ipo-analysis',
     'option-advice',
     'advice',
   ]);
   assert.deepEqual(
-    kindsForFlags({ ...all, skipAsset: true, skipWatchlist: true, skipIpo: true, skipOption: true }),
+    kindsForFlags({ ...all, skipAsset: true, skipWatchlist: true, skipCrisis: true, skipIpo: true, skipOption: true }),
     ['advice'],
   );
   assert.deepEqual(
-    kindsForFlags({ ...all, skipWatchlist: true, skipIpo: true, skipOption: true, skipAdvice: true }),
+    kindsForFlags({ ...all, skipWatchlist: true, skipCrisis: true, skipIpo: true, skipOption: true, skipAdvice: true }),
     ['asset-analysis'],
   );
   assert.deepEqual(
-    kindsForFlags({ ...all, skipAsset: true, skipIpo: true, skipOption: true, skipAdvice: true }),
+    kindsForFlags({ ...all, skipAsset: true, skipCrisis: true, skipIpo: true, skipOption: true, skipAdvice: true }),
     ['watchlist-analysis'],
   );
   assert.deepEqual(
-    kindsForFlags({ ...all, skipAsset: true, skipWatchlist: true, skipOption: true, skipAdvice: true }),
+    kindsForFlags({ ...all, skipAsset: true, skipWatchlist: true, skipIpo: true, skipOption: true, skipAdvice: true }),
+    ['crisis-analysis'],
+  );
+  assert.deepEqual(
+    kindsForFlags({ ...all, skipAsset: true, skipWatchlist: true, skipCrisis: true, skipOption: true, skipAdvice: true }),
     ['ipo-analysis'],
   );
   assert.deepEqual(
-    kindsForFlags({ ...all, skipAsset: true, skipWatchlist: true, skipIpo: true, skipAdvice: true }),
+    kindsForFlags({ ...all, skipAsset: true, skipWatchlist: true, skipCrisis: true, skipIpo: true, skipAdvice: true }),
     ['option-advice'],
   );
-  assert.deepEqual(kindsForFlags({ ...all, skipAsset: true, skipWatchlist: true, skipIpo: true, skipOption: true, skipAdvice: true }), []);
+  assert.deepEqual(
+    kindsForFlags({ ...all, skipAsset: true, skipWatchlist: true, skipCrisis: true, skipIpo: true, skipOption: true, skipAdvice: true }),
+    [],
+  );
 });
 
 /* ──────────────────────── 调度器：可重试失败 → 自动续跑 ──────────────────────── */
@@ -527,7 +542,14 @@ test('启动自愈：进程在定时流水线中途退出 → 45 秒后从 stale
       startedAt: new Date(clock.state.now).toISOString(),
       taskIds: ['sched_1'],
       taskNames: ['盘前'],
-      flags: { skipAsset: false, skipWatchlist: true, skipIpo: true, skipOption: true, skipAdvice: true },
+      flags: {
+        skipAsset: false,
+        skipWatchlist: true,
+        skipCrisis: true,
+        skipIpo: true,
+        skipOption: true,
+        skipAdvice: true,
+      },
     });
 
     const agent = fakeAgent(repo, { now: () => clock.state.now });
@@ -625,7 +647,14 @@ test('启动自愈：续跑被中断的阶段后补跑没来得及执行的阶�
       startedAt: at(0),
       taskIds: ['sched_1'],
       taskNames: ['盘前'],
-      flags: { skipAsset: false, skipWatchlist: false, skipIpo: true, skipOption: true, skipAdvice: false },
+      flags: {
+        skipAsset: false,
+        skipWatchlist: false,
+        skipCrisis: true,
+        skipIpo: true,
+        skipOption: true,
+        skipAdvice: false,
+      },
     });
 
     const agent = fakeAgent(repo, { now: () => clock.state.now });
@@ -649,6 +678,7 @@ test('启动自愈：续跑被中断的阶段后补跑没来得及执行的阶�
       assert.deepEqual(loadRetryJob(repo)?.followUpFlags, {
         skipAsset: true,
         skipWatchlist: false,
+        skipCrisis: true,
         skipIpo: true,
         skipOption: true,
         skipAdvice: false,
@@ -694,7 +724,14 @@ test('启动自愈：被中断的恰好是最后一个阶段时，续跑完不�
       startedAt: at(0),
       taskIds: ['sched_1'],
       taskNames: ['盘前'],
-      flags: { skipAsset: false, skipWatchlist: false, skipIpo: true, skipOption: true, skipAdvice: false },
+      flags: {
+        skipAsset: false,
+        skipWatchlist: false,
+        skipCrisis: true,
+        skipIpo: true,
+        skipOption: true,
+        skipAdvice: false,
+      },
     });
 
     const agent = fakeAgent(repo, { now: () => clock.state.now });

@@ -96,11 +96,18 @@ import type { AgentRetryPending } from '../src/api/client';
  * 单一测试入口（`rollup.test.config.mjs` 只把本文件当作 input），不修改本文件任何断言。
  */
 import './options-web.test';
+/**
+ * 危机预警 UI 的专项断言在 `crisis-web.test.tsx`。rollup 测试入口只有本文件
+ * （`rollup.test.config.mjs` 的 input 是单个 `test/render.test.tsx`），所以必须
+ * 显式 import 才会被编译进 `dist-test` 并被执行 —— 与上面 options-web.test 同理。
+ */
+import './crisis-web.test';
 
 const ROUTES: { path: string; expect: string[] }[] = [
   { path: '/', expect: ['Dashboard'] },
   { path: '/assets', expect: ['我的资产'] },
   { path: '/watchlist', expect: ['我的标的'] },
+  { path: '/crisis', expect: ['危机预警'] },
   { path: '/compare', expect: ['选择对比标的', '财报对比'] },
   { path: '/advice', expect: ['AI 投资建议'] },
   { path: '/ipo', expect: ['新股打新', 'IPO Desk'] },
@@ -2182,4 +2189,36 @@ test('提示条接线：读取自动续跑状态，自动续跑的 id 不进入�
   for (const field of ['failedRunIds', 'taskNames', 'lastError', 'nextRunAt', 'maxAttempts', 'attempt']) {
     assert.ok(new RegExp(`\\b${field}\\b`).test(client), `自动续跑契约缺少 ${field}`);
   }
+});
+
+/* ═════════════════ Dashboard 危机风险小卡（payload.crisis 可选字段） ═════════════════ */
+
+test('Dashboard 危机风险小卡：payload.crisis 可选，未评估时给「尚未进行评估」与 /crisis 入口', () => {
+  const page = readSource('pages', 'Dashboard.tsx');
+  // 契约里 DashboardPayload.crisis 是可选字段：旧服务端没有它、或从未评估过。两种都要按 null 处理，
+  // 不能写 payload.crisis.regime（滚动升级时会整页白屏）。
+  assert.ok(/payload\?\.crisis\s*\?\?\s*null/.test(page), '必须用 payload?.crisis ?? null 读取可选字段');
+  assert.ok(!/payload\.crisis\./.test(page), '不得直接解引用 payload.crisis（字段可能不存在）');
+  assert.ok(page.includes('危机风险'), 'Dashboard 必须有「危机风险」小卡');
+  assert.ok(page.includes('尚未进行危机评估'), 'crisis 为 null / undefined 时必须显示「尚未进行危机评估」');
+  assert.ok(page.includes("'查看危机预警'") && page.includes("'去运行危机预测'"), '小卡动作文案按有无评估切换');
+  assert.ok((page.match(/to="\/crisis"/g) ?? []).length >= 2, '空态与已评估两种状态都要能跳到 /crisis');
+  assert.ok(/CRISIS_REGIME_GUIDANCE|regimeGuidance/.test(page), '小卡要显示阶段操作基调（与危机页同口径）');
+  for (const helper of ['formatScore', 'formatProbability', 'scoreChangeText', 'regimeLabel', 'regimeTone']) {
+    assert.ok(page.includes(helper), `小卡文案必须复用 crisisView 的 ${helper}（避免两页口径漂移）`);
+  }
+  for (const field of ['activeMeasureCount', 'measureCount', 'nextReviewAt', 'createdAt']) {
+    assert.ok(page.includes(field), `小卡缺少 DashboardCrisis.${field}`);
+  }
+  assert.ok(/scoreChange == null/.test(page), '没有上一次评估（scoreChange = null）时要给「无可比」文案而不是 +0');
+  assert.ok(/import\s*\{[^}]*\}\s*from\s*'\.\/crisisView'/.test(page), '必须从 crisisView 复用纯函数');
+});
+
+test('Dashboard 危机小卡：风险分变化沿用「正 = 风险上升」的警示色语义', () => {
+  const view = readSource('pages', 'crisisView.ts');
+  assert.ok(/scoreChangeTone/.test(view), 'crisisView 必须导出 scoreChangeTone');
+  assert.ok(/return change > 0 \? 'pos' : 'neg'/.test(view), '正数（风险上升）用 pos=警示色，负数用 neg');
+  assert.ok(/scoreChangeText/.test(view) && /持平/.test(view), '0 要显示「持平」，与 null（—）区分');
+  const page = readSource('pages', 'Dashboard.tsx');
+  assert.ok(/scoreChangeTone\(crisis\.scoreChange\)/.test(page), '小卡必须按 scoreChange 的语义着色');
 });

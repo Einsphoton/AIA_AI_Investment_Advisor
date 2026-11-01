@@ -1,13 +1,21 @@
 /**
  * AI 投资建议 pipeline (ARCHITECTURE.md §4.3-3).
  *
- * asset analysis → watchlist analysis → advice, sharing one Agent Loop. Advice
- * creation is budget-gated inside the `create_advice` tool; this module hands the
- * model the holdings, the refreshed watchlist and the live budget status.
+ * asset analysis → watchlist analysis → crisis analysis → advice, sharing one Agent
+ * Loop. Advice creation is budget-gated inside the `create_advice` tool; this module
+ * hands the model the holdings, the refreshed watchlist, the live budget status and
+ * the latest crisis risk regime.
  *
  * Owner: agent-engine.
  */
-import { PERSONA_MAP, type AgentRun, type AgentRunKind, type AgentRunSummary, type OptionSettings } from '@aia/shared';
+import {
+  CRISIS_REGIME_LABELS,
+  PERSONA_MAP,
+  type AgentRun,
+  type AgentRunKind,
+  type AgentRunSummary,
+  type OptionSettings,
+} from '@aia/shared';
 import { AppError } from '../errors.js';
 import type { Repo } from '../types/repo.js';
 import { budgetLine, computeBudgetStatus } from '../agent/budget.js';
@@ -21,11 +29,14 @@ import {
   trimForPrompt,
   type PipelineContext,
 } from './analytics.js';
+import { runCrisisAnalysis } from './crisis-pipeline.js';
 import { listIpoPayload } from './ipo.js';
 
 export interface FullPipelineOptions {
   skipAsset?: boolean;
   skipWatchlist?: boolean;
+  /** 经济危机预测（确定性快照 + AI 情景推演，独立 run kind `crisis-analysis`）。 */
+  skipCrisis?: boolean;
   /** 打新分析（新股发行信息刷新 + 是否申购结论）。 */
   skipIpo?: boolean;
   /** 期权卖权阶段（独立 run kind `option-advice`）；还受 `settings.option.runWithPipeline` 控制。 */
@@ -37,6 +48,7 @@ export interface FullPipelineOptions {
 export interface PipelinePlan {
   asset: boolean;
   watchlist: boolean;
+  crisis: boolean;
   ipo: boolean;
   option: boolean;
   advice: boolean;
@@ -57,6 +69,7 @@ export function planPipeline(
   return {
     asset: !options.skipAsset,
     watchlist: !options.skipWatchlist,
+    crisis: !options.skipCrisis,
     ipo: !options.skipIpo,
     option: !options.skipOption && option.runWithPipeline !== false,
     advice: !options.skipAdvice,
@@ -102,6 +115,26 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
   const holdings = assets
     .map((asset) => compactHolding(asset, transactions.filter((tx) => tx.assetId === asset.id)))
     .filter((holding) => !holding.closed);
+
+  // 最近一次危机评估：风险档位是「加不加仓 / 提不提现金」的关键上下文。读库失败或
+  // 团队成员尚未部署该契约时按「尚未评估」处理，绝不让建议生成整体失败。
+  let crisisLine = '尚未进行危机评估（按常规风险预算执行，不假设任何危机档位）。';
+  let crisisMeasures: string[] = [];
+  try {
+    const latest = repo.getLatestCrisisAssessment();
+    if (latest) {
+      const regimeLabel = CRISIS_REGIME_LABELS[latest.regime] ?? latest.regime;
+      crisisLine =
+        `风险分 ${latest.score}（${regimeLabel}），未来 6 个月进入衰退/危机的推算概率 ${Math.round(latest.probability * 100)}%` +
+        `，评估于 ${latest.createdAt}${latest.nextReviewAt ? `，下次复审 ${latest.nextReviewAt}` : ''}`;
+      crisisMeasures = latest.measures
+        .filter((measure) => measure.priority === 1 && measure.active)
+        .map((measure) => measure.title)
+        .slice(0, 5);
+    }
+  } catch {
+    /* 没有评估 / 读库失败 = 按未评估处理。 */
+  }
   const watchlist = repo.listWatchlist().map((item) => ({
     id: item.id,
     name: item.name,
@@ -145,9 +178,12 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
         : null,
     }));
   const goal = [
-    '请基于持仓、自选标的、预算与投资性格，生成本批次可执行的买卖建议。',
+    '请基于持仓、自选标的、预算、危机风险档位与投资性格，生成本批次可执行的买卖建议。',
     `投资性格：${persona.label} — ${persona.guidance}`,
     `本月预算：${budget.markets.map((market) => budgetLine(market)).join('；')}`,
+    `危机风险（最近一次危机评估）：${crisisLine}${
+      crisisMeasures.length > 0 ? `；已触发的优先措施：${crisisMeasures.join('；')}` : ''
+    }`,
     exhausted.length > 0
       ? `注意：${exhausted.map((market) => market.market).join('、')} 当月预算已用尽，禁止对这些市场生成买入建议（create_advice 会直接拒绝）。`
       : '所有市场预算均未用尽。',
@@ -164,6 +200,7 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
     '   —— 如果确实要买入「我的标的」之外的标的，这是允许的，但必须在 reason 开头写明「池外标的」并解释为什么它比池内候选更值得买（该建议会被标记为「池外」，等于跳过了候选池筛选）。',
     '6) 【打新与预算联动】下表是本次打新分析给出的结论与用户的申购/中签登记。打新缴款会占用同一市场的当月资金，制定买入建议时必须把它算进去（例如港股中签已占用资金、A股中签待缴款），避免建议金额超出真实可用现金；如某只新股的打新结论为 subscribe 且申购截止临近，请在 reason 里提示该资金占用。',
     '6.1) 打新结论里的「胜率」（0-1，上市后正收益概率）与「预期收益」（%，可为负）是取舍依据：高胜率高预期收益的打新可以优先占用当月现金；胜率低或预期收益为负的（`verdict=avoid`）不值得占用额度。注意「中签率」与「胜率」不是一回事，不要混用。',
+    '6.2) 【危机风险联动】建议必须与上面的危机风险档位一致：风险分高 / 阶段为衰退或危机时，降低新增买入金额与频次、提高现金与低波动资产（宽基 ETF / 高股息）比重、优先减持高波动 / 高估值 / 高相关持仓，并在 reason 里引用风险分或阶段；风险分低（扩张期）时不要因此放宽来源纪律与估值要求。这是**判断依据**，系统不会硬编码拦截买入 —— 取舍要写进每条建议的 reason。',
     `打新情况（无记录表示当前没有可打新标的或尚未分析）：${JSON.stringify(ipo)}`,
     `持仓（含成本与盈亏）：${JSON.stringify(holdings)}`,
     `自选标的：${JSON.stringify(watchlist)}`,
@@ -181,16 +218,19 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
   return run;
 }
 
-/** asset analysis → watchlist analysis → ipo → option → advice (used by `/api/agent/run-now`). */
+/** asset → watchlist → crisis → ipo → option → advice (used by `/api/agent/run-now`). */
 export async function runFullPipeline(context: PipelineContext, options: FullPipelineOptions = {}): Promise<AgentRun> {
   const plan = planPipeline(options, safeSettings(context.repo).option);
-  if (!plan.asset && !plan.watchlist && !plan.ipo && !plan.option && !plan.advice) {
+  if (!plan.asset && !plan.watchlist && !plan.crisis && !plan.ipo && !plan.option && !plan.advice) {
     throw new AppError(409, 'NOTHING_TO_RUN', '本次流水线未勾选任何步骤');
   }
   // 收集本轮所有阶段的 run：失败的那几条要交给调度器自动续跑（见 PipelineFailureError）。
   const runs: AgentRun[] = [];
   if (plan.asset) runs.push(await runAssetAnalysis(context));
   if (plan.watchlist) runs.push(await runWatchlistAnalysis(context));
+  // 危机预测排在打新与建议之前：最新风险档位会影响「打新值不值得占资金」与建议的仓位安排，
+  // 建议阶段必须读到本轮刚写入的评估（而不是上一轮的旧档位）。
+  if (plan.crisis) runs.push(await runCrisisAnalysis(context));
   // 打新分析排在建议之前：新股的「是否申购」结论会影响当月的资金安排。
   if (plan.ipo) runs.push(await runIpoAnalysis(context));
   // 期权卖权插在股票建议之前：卖 Put 的现金担保与卖 Call 的持股都占用当月资源，
@@ -206,7 +246,8 @@ export async function runFullPipeline(context: PipelineContext, options: FullPip
 
 /**
  * 流水线步骤开关由调用方给出：定时入口（`services/scheduler.ts`）按**到期任务的并集**
- * 计算（`mergeTaskFlags`），手工入口不传 = 五步全跑（期权阶段仍受设置里的总开关约束）。
+ * 计算（`mergeTaskFlags`），手工入口不传 = 全部阶段都跑（危机预测由任务的可选开关
+ * `runCrisisAnalysis` 控制，缺失即不跑；期权阶段仍受设置里的总开关约束）。
  */
 
 /** Latest run summary of a kind, for `GET /api/.../last` endpoints. */

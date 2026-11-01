@@ -33,6 +33,12 @@ export interface ScheduleTaskDraft {
   runWatchlistAnalysis: boolean;
   /** 2026-10 新增：打新分析（刷新新股信息 + 是否申购结论）。 */
   runIpoAnalysis: boolean;
+  /**
+   * 2026-10 新增：经济危机预测（可选，默认关闭）。
+   * 契约里 `ScheduleTask.runCrisisAnalysis` 是可选字段，草稿里固定为布尔，
+   * 保存时原样下发；老任务缺该字段按 `false` 处理，行为不变。
+   */
+  runCrisisAnalysis: boolean;
   runAdvice: boolean;
 }
 
@@ -109,6 +115,7 @@ export function newScheduleDraft(over: Partial<ScheduleTaskDraft> = {}): Schedul
     runAssetAnalysis: DEFAULT_SCHEDULE_TASK.runAssetAnalysis,
     runWatchlistAnalysis: DEFAULT_SCHEDULE_TASK.runWatchlistAnalysis,
     runIpoAnalysis: DEFAULT_SCHEDULE_TASK.runIpoAnalysis,
+    runCrisisAnalysis: DEFAULT_SCHEDULE_TASK.runCrisisAnalysis === true,
     runAdvice: DEFAULT_SCHEDULE_TASK.runAdvice,
     ...over,
   };
@@ -126,6 +133,8 @@ export function toScheduleDraft(task: ScheduleTask): ScheduleTaskDraft {
     runAssetAnalysis: task.runAssetAnalysis !== false,
     runWatchlistAnalysis: task.runWatchlistAnalysis !== false,
     runIpoAnalysis: task.runIpoAnalysis !== false,
+    // 可选字段：缺失 = 关闭（老库里的任务不会被这次升级悄悄打开危机预测）。
+    runCrisisAnalysis: task.runCrisisAnalysis === true,
     runAdvice: task.runAdvice !== false,
   };
 }
@@ -183,7 +192,13 @@ const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 export function toSchedulePayload(draft: ScheduleTaskDraft): ScheduleTask {
   const name = draft.name.trim();
   if (!name) throw new Error('定时任务必须有名称');
-  if (!draft.runAssetAnalysis && !draft.runWatchlistAnalysis && !draft.runIpoAnalysis && !draft.runAdvice) {
+  if (
+    !draft.runAssetAnalysis &&
+    !draft.runWatchlistAnalysis &&
+    !draft.runIpoAnalysis &&
+    !draft.runCrisisAnalysis &&
+    !draft.runAdvice
+  ) {
     throw new Error(`定时任务「${name}」至少要选择一个要跑的步骤`);
   }
   const dailyTime = draft.dailyTime.trim();
@@ -208,6 +223,7 @@ export function toSchedulePayload(draft: ScheduleTaskDraft): ScheduleTask {
     runAssetAnalysis: draft.runAssetAnalysis,
     runWatchlistAnalysis: draft.runWatchlistAnalysis,
     runIpoAnalysis: draft.runIpoAnalysis,
+    runCrisisAnalysis: draft.runCrisisAnalysis,
     runAdvice: draft.runAdvice,
   };
 }

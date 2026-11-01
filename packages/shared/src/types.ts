@@ -55,6 +55,8 @@ export type AgentRunKind =
   | 'ipo-analysis'
   /** 期权卖权：结合持仓与期权链筛选「安全收权利金」的合约并给出建议。 */
   | 'option-advice'
+  /** 经济危机预测：确定性指标引擎 + 情景推演 + 分档应对措施。 */
+  | 'crisis-analysis'
   | 'advice'
   | 'chat'
   | 'scheduled'
@@ -196,6 +198,11 @@ export interface ScheduleTask {
   runWatchlistAnalysis: boolean;
   /** 打新分析：对新股/次新股标的做财报 / 招股书 / 基本面与申购建议。 */
   runIpoAnalysis: boolean;
+  /**
+   * 经济危机预测（可选，默认关闭）：跑确定性指标引擎 + AI 情景推演与应对措施。
+   * 缺失视为 `false`，因此老库里的任务配置不受影响。
+   */
+  runCrisisAnalysis?: boolean;
   runAdvice: boolean;
 }
 
@@ -1460,7 +1467,207 @@ export interface DashboardPayload {
   budget: BudgetStatus;
   indices: Quote[];
   updatedAt: string;
+  /** 经济危机风险小卡（最近一次 AI 评估；没有评估过则为 null）。 */
+  crisis?: DashboardCrisis | null;
 }
+
+/* ───────────────────── 经济危机预测与应对措施（Crisis Radar） ───────────────── */
+
+/**
+ * 危机阶段（粗粒度状态机）。
+ *
+ * 由确定性引擎按综合风险分 `score` 分档得出（阈值见 `CRISIS_THRESHOLDS`）：
+ * expansion（扩张）< slowdown（放缓）< contraction（衰退）< crisis（危机）。
+ */
+export type CrisisRegime = 'expansion' | 'slowdown' | 'contraction' | 'crisis';
+
+/** 指标所属维度，决定它在综合分里的权重归属。 */
+export type CrisisSignalCategory = 'growth' | 'inflation' | 'liquidity' | 'market' | 'global';
+
+/** 一条指标的危机读数（服务端确定性计算；AI 只能引用，不能改写）。 */
+export interface CrisisSignal {
+  id: string;
+  label: string;
+  category: CrisisSignalCategory;
+  /** 最新原始值；`null` = 上游缺失（`note` 写明原因），绝不当作 0。 */
+  value: number | null;
+  /** 前一期值（判断方向用；缺失为 null）。 */
+  prevValue: number | null;
+  unit: string;
+  /** 数据期（`YYYY-MM` / `YYYY-MM-DD`）。 */
+  period: string;
+  /** 归一化风险度 0-1：越大越危险。 */
+  risk: number;
+  /** 对综合分的贡献（0-100 分制）。 */
+  contribution: number;
+  /** 在所属维度内的权重（0-1；缺失指标为 0）。 */
+  weight: number;
+  direction: 'up' | 'down' | 'flat' | 'unknown';
+  note: string;
+  source: string;
+}
+
+/** 指数 / ETF 代理的市场压力读数（回撤、波动、均线偏离）。 */
+export interface CrisisIndexStress {
+  /** 展示名，例如「沪深300指数（000300）」。 */
+  label: string;
+  code: string;
+  market: Market;
+  /** 是否用 ETF 代理（港股/美股的上游指数序列不可用，用本地 ETF 代理）。 */
+  proxy: boolean;
+  price: number;
+  /** 距 52 周高点的回撤（%，正数 = 回撤幅度）。 */
+  drawdownPct: number;
+  /** 20 日年化波动率（%）。 */
+  volatilityPct: number;
+  /** 收盘价相对 200 日均线的偏离（%）。 */
+  ma200DeviationPct: number;
+  /** 数据日 `YYYY-MM-DD`。 */
+  period: string;
+  source: string;
+}
+
+/** 风险分分档阈值（与 `CrisisSnapshot.regime` 一一对应）。 */
+export interface CrisisThresholds {
+  slowdown: number;
+  contraction: number;
+  crisis: number;
+}
+
+/** 一次确定性危机快照：所有数字来自数据源，可重建、可复盘。 */
+export interface CrisisSnapshot {
+  asOf: string;
+  /** 综合风险分 0-100。 */
+  score: number;
+  regime: CrisisRegime;
+  /** 未来 `horizonMonths` 个月进入衰退/危机的推算概率（0-1）。 */
+  probability: number;
+  horizonMonths: number;
+  /** 当前贡献最大的 3 个指标 id。 */
+  drivers: string[];
+  signals: CrisisSignal[];
+  indices: CrisisIndexStress[];
+  thresholds: CrisisThresholds;
+  /** 真实故障 / 降级。 */
+  warnings: string[];
+  /** 口径说明与已知覆盖缺口（不是故障）。 */
+  notes: string[];
+}
+
+/** 应对措施类别。 */
+export type CrisisMeasureCategory = 'cash' | 'position' | 'hedge' | 'allocation' | 'income' | 'watch' | 'discipline';
+
+/** 措施触发方式：服务端按当前快照确定性求值。 */
+export type CrisisMeasureTriggerKind = 'immediate' | 'score_at_least' | 'drawdown_at_least' | 'manual';
+
+export interface CrisisMeasureTrigger {
+  kind: CrisisMeasureTriggerKind;
+  /** `score_at_least`：0-100 分；`drawdown_at_least`：回撤 %（正数）。 */
+  threshold?: number;
+  /** 限定市场（例如只针对 A 股持仓）。 */
+  market?: Market;
+  note?: string;
+}
+
+/** 一条可执行的应对措施（AI 撰写，服务端校验与求值）。 */
+export interface CrisisMeasure {
+  id: string;
+  category: CrisisMeasureCategory;
+  /** 1 = 立即执行，2 = 条件触发，3 = 结构性安排。 */
+  priority: 1 | 2 | 3;
+  title: string;
+  action: string;
+  rationale: string;
+  trigger: CrisisMeasureTrigger;
+  /** 按**当前**快照是否已触发；由服务端覆盖模型传入的值。 */
+  active: boolean;
+  /** 量化目标，例如「现金占组合 ≥30%」「单市场仓位 ≤20%」。 */
+  target: string;
+  /** 护栏：与预算 / 持仓 / 交易单位冲突时的边界说明。 */
+  guardrail: string;
+}
+
+/** 情景推演的一档（概率合计应 ≈ 1）。 */
+export interface CrisisScenario {
+  id: string;
+  label: string;
+  probability: number;
+  horizonMonths: number;
+  description: string;
+  triggers: string[];
+  portfolioImpact: string;
+}
+
+/** 一次完整的危机预测评估（AI 写回，历史留存）。 */
+export interface CrisisAssessment {
+  id: string;
+  createdAt: string;
+  runId: string | null;
+  title: string;
+  /** 写作时冻结的确定性快照（复盘「当时指标是什么」）。 */
+  snapshot: CrisisSnapshot;
+  /** 危机预测正文（Markdown）。 */
+  prediction: string;
+  /** 未来 6 个月进入衰退/危机的综合概率（0-1）。 */
+  probability: number;
+  scenarios: CrisisScenario[];
+  /** 传导路径（最多 5 条）。 */
+  transmission: string[];
+  measures: CrisisMeasure[];
+  confidence: number;
+  sources: string[];
+  warnings: string[];
+  nextReviewAt: string | null;
+}
+
+/** 历史列表的轻量摘要。 */
+export interface CrisisAssessmentSummary {
+  id: string;
+  createdAt: string;
+  runId: string | null;
+  title: string;
+  score: number;
+  regime: CrisisRegime;
+  probability: number;
+  confidence: number;
+  measureCount: number;
+  activeMeasureCount: number;
+}
+
+/** 风险分趋势点（新 → 旧）。 */
+export interface CrisisTrendPoint {
+  at: string;
+  score: number;
+  probability: number;
+  regime: CrisisRegime;
+}
+
+/** `GET /api/crisis`：已落库的评估 + 风险分趋势。 */
+export interface CrisisPayload {
+  latest: CrisisAssessment | null;
+  /** 历史摘要（新 → 旧）。 */
+  history: CrisisAssessmentSummary[];
+  /** 风险分趋势（新 → 旧），用于画曲线。 */
+  trend: CrisisTrendPoint[];
+  warnings: string[];
+  updatedAt: string;
+}
+
+/** Dashboard 上的危机风险小卡（读最近一次评估，没有评估则为 null）。 */
+export interface DashboardCrisis {
+  assessmentId: string;
+  title: string;
+  createdAt: string;
+  score: number;
+  regime: CrisisRegime;
+  probability: number;
+  nextReviewAt: string | null;
+  measureCount: number;
+  activeMeasureCount: number;
+  /** 与上一次评估相比的风险分变化（正 = 风险上升）；没有上一次评估为 null。 */
+  scoreChange: number | null;
+}
+
 
 /* ──────────────────────────────── market data ─────────────────────────────── */
 
@@ -1819,7 +2026,7 @@ export type AgentEvent =
       type: 'entity';
       runId: string;
       action: 'created' | 'updated' | 'deleted';
-      entity: 'asset' | 'watchlist' | 'ipo' | 'advice' | 'briefing' | 'settings';
+      entity: 'asset' | 'watchlist' | 'ipo' | 'advice' | 'briefing' | 'settings' | 'crisis';
       id: string;
       label: string;
     }
@@ -1862,6 +2069,8 @@ export interface BackupPayload {
   /** 期权卖权：卖出的合约与到期结算记录（老备份没有，读取时按空数组处理）。 */
   optionContracts?: OptionPosition[];
   optionSettlements?: OptionSettlement[];
+  /** 经济危机：历史评估记录（老备份没有，读取时按空数组处理）。 */
+  crisisAssessments?: CrisisAssessment[];
   runs?: AgentRunSummary[];
   settings?: Omit<Settings, 'llm'> & { llm: Omit<LlmConfig, 'apiKey'> };
 }
@@ -1876,6 +2085,8 @@ export interface ImportResult {
   /** 期权卖权：导入的卖出合约数与结算记录数。 */
   optionContracts: number;
   optionSettlements: number;
+  /** 经济危机：导入的历史评估数（老备份 = 0）。 */
+  crisisAssessments?: number;
   skipped: number;
   mode: ImportMode;
 }
@@ -1904,6 +2115,8 @@ export interface ClearDataResult {
   optionContracts: number;
   /** 期权卖权：到期结算记录。 */
   optionSettlements: number;
+  /** 经济危机：历史评估记录。 */
+  crisisAssessments?: number;
   runs: number;
   steps: number;
   runMessages: number;
