@@ -97,6 +97,11 @@ import type { AgentRetryPending } from '../src/api/client';
  */
 import './options-web.test';
 /**
+ * 「我的持仓」单元格的专项断言在 `advice-holding.test.tsx`（买入=是否已持有，
+ * 卖出=可卖份额/占比/剩余）。同理必须显式 import 才会进 `dist-test`。
+ */
+import './advice-holding.test';
+/**
  * 危机预警 UI 的专项断言在 `crisis-web.test.tsx`。rollup 测试入口只有本文件
  * （`rollup.test.config.mjs` 的 input 是单个 `test/render.test.tsx`），所以必须
  * 显式 import 才会被编译进 `dist-test` 并被执行 —— 与上面 options-web.test 同理。
@@ -1141,6 +1146,8 @@ test('契约：WatchItem 带预期期限字段，AdviceItem 带来源字段', ()
   assert.ok(/expectedReturnHorizon\?: string/.test(types), 'UpdateWatchItemInput 缺少 expectedReturnHorizon');
   assert.ok(/export type AdviceOrigin/.test(types), '缺少 AdviceOrigin 类型');
   assert.ok(/origin: AdviceOrigin/.test(types), 'AdviceItem 缺少 origin');
+  assert.ok(/export interface AdviceHolding/.test(types), '缺少 AdviceHolding（我的持仓快照）');
+  assert.ok(/holding: AdviceHolding \| null/.test(types), 'AdviceItem 缺少 holding');
 });
 
 test('契约：建议结果追踪的共享类型存在（前端与后端同一份口径）', () => {

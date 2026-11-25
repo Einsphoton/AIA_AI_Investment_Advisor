@@ -552,6 +552,36 @@ export interface UpdateWatchItemInput {
  */
 export type AdviceOrigin = 'holding' | 'watchlist' | 'external';
 
+/**
+ * 建议对应的「我的资产」持仓快照。
+ *
+ * 存在的意义：用户处理一条建议时，第一件想知道的不是 AI 说了什么，而是
+ * 「我现在到底持不持有、持有多少、成本多少、赚了还是亏了」——
+ *   买入：`null` = 尚未持有（本次是新开仓）；非空 = 已持有（本次是加仓）。
+ *   卖出：`null` = 没有可卖份额（确认时会被账本校验拦下）；非空 = 可以卖这么多。
+ *
+ * 数字口径与 `/api/assets` 完全一致（同一个 `computePosition`），只是去掉了
+ * spark / AI 摘要等建议页用不到的字段，避免列表响应膨胀。
+ * `price <= 0` 表示行情尚未刷新，此时 `unrealizedPnl` 不具参考意义，界面必须
+ * 显示「待行情」而不是 -100%。
+ */
+export interface AdviceHolding {
+  assetId: string;
+  /** 当前持仓份额（> 0；已清仓不会出现在这里）。 */
+  shares: number;
+  /** 成本均价（每股/份）。 */
+  avgCost: number;
+  /** 持仓成本合计 = shares × avgCost。 */
+  cost: number;
+  /** 最新价；0 = 行情不可用。 */
+  price: number;
+  /** 持仓市值 = shares × price。 */
+  marketValue: number;
+  unrealizedPnl: number;
+  unrealizedPnlPct: number;
+  currency: string;
+}
+
 export interface AdviceItem {
   id: string;
   batchId: string;
@@ -588,6 +618,14 @@ export interface AdviceItem {
   /** Filled when the advice was confirmed into the portfolio. */
   executedShares: number | null;
   executedPrice: number | null;
+  /**
+   * 该标的在「我的资产」里的持仓快照（未持有 / 已清仓时为 null）。
+   *
+   * 买入建议：判断这是「新开仓」还是「加仓」；卖出建议：判断可卖份额是否足够
+   * （`targetShares > holding.shares` 时界面必须提示无法执行）。
+   * 期权建议里装的是**标的**的持仓（覆盖式卖 Call 的担保来源）。
+   */
+  holding: AdviceHolding | null;
   /** 期权卖权方案（instrument='option' 时非空）。 */
   option: OptionAdvicePlan | null;
 }

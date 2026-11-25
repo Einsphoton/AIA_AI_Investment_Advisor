@@ -84,7 +84,7 @@ export function buildBackupPayload(
     assets: bundle.assets.map((asset) => toAssetSummary(asset, byAsset.get(asset.id) ?? [])),
     transactions: bundle.transactions.map(toTransaction),
     watchlist: bundle.watchlist.map(toWatchItem),
-    advice: bundle.advice.map(toAdviceItem),
+    advice: bundle.advice.map((row) => toAdviceItem(row)),
     ipoOffers: bundle.ipoOffers.map((row) => toIpoOffer(row, bundle.ipoSubscriptions.find((sub) => sub.offerUid === row.uid) ?? null)),
     ipoSubscriptions: bundle.ipoSubscriptions.map(toIpoSubscription),
     // 期权卖权：合约带上下它的结算记录（一个合约一条），恢复后「到期结论」不丢。

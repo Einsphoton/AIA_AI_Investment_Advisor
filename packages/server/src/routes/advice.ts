@@ -14,6 +14,7 @@ import { z } from 'zod';
 
 import {
   MARKET_CURRENCY,
+  type AdviceHolding,
   type AdviceItem,
   type BudgetStatus,
 } from '@aia/shared';
@@ -28,8 +29,10 @@ import {
   computeBudgetStatus,
   computePosition,
   findLedgerDeficit,
+  toAdviceHolding,
   toAdviceItem,
   toAssetDetail,
+  toAssetSummary,
 } from '../services/portfolio.js';
 
 const listQuerySchema = z.object({
@@ -54,6 +57,28 @@ function requireAdvice(id: string): AdviceRow {
   return advice;
 }
 
+/**
+ * 建议 DTO + 「我的资产」持仓快照。
+ *
+ * 优先用建议自己的 `assetId`；老数据 / 池外建议可能没有链接，但标的其实已在
+ * 持仓里，所以再按 `code + market + type` 反查一次 —— 界面上的「是否已持有」
+ * 必须与 `/api/assets` 的账本一致，不能因为链接缺失就误报「未持有」。
+ * 已清仓（shares <= 0）按未持有处理：买入=新开仓，卖出=无可卖份额。
+ */
+function toAdviceItemWithHolding(row: AdviceRow, cache?: Map<string, AdviceHolding | null>): AdviceItem {
+  const repo = getRepo();
+  const asset =
+    (row.assetId ? repo.getAsset(row.assetId) : undefined) ?? repo.findAsset(row.code, row.market, row.type);
+  if (!asset) return toAdviceItem(row, null);
+  let holding = cache?.get(asset.id);
+  if (holding === undefined) {
+    const summary = toAssetSummary(asset, repo.listTransactions(asset.id));
+    holding = summary.shares > 0 ? toAdviceHolding(summary) : null;
+    cache?.set(asset.id, holding);
+  }
+  return toAdviceItem(row, holding);
+}
+
 export async function registerAdviceRoutes(app: FastifyInstance): Promise<void> {
   const logger = app.log as unknown as LoggerLike;
 
@@ -74,7 +99,12 @@ export async function registerAdviceRoutes(app: FastifyInstance): Promise<void> 
 
   app.get('/api/advice', async (request) => {
     const query = parseOrThrow(listQuerySchema, request.query, '查询参数');
-    const items = getRepo().listAdvice(query.status ? { status: query.status } : {}).map(toAdviceItem);
+    const repo = getRepo();
+    // 同一标的可能有多条建议（不同批次）：按 assetId 缓存持仓快照，避免 O(n) 次账本重放。
+    const holdingCache = new Map<string, AdviceHolding | null>();
+    const items = repo
+      .listAdvice(query.status ? { status: query.status } : {})
+      .map((row) => toAdviceItemWithHolding(row, holdingCache));
     const response: { items: AdviceItem[]; budget: BudgetStatus } = { items, budget: budgetStatus() };
     return response;
   });
@@ -85,7 +115,7 @@ export async function registerAdviceRoutes(app: FastifyInstance): Promise<void> 
     if (advice.status !== 'pending') throw conflict(`该建议当前状态为 ${advice.status}，无法驳回`);
     const updated = getRepo().updateAdvice(id, { status: 'rejected', decidedAt: nowIso() });
     if (!updated) throw notFound(`建议不存在：${id}`);
-    return toAdviceItem(updated);
+    return toAdviceItemWithHolding(updated);
   });
 
   app.post('/api/advice/:id/confirm', async (request) => {
@@ -193,7 +223,7 @@ export async function registerAdviceRoutes(app: FastifyInstance): Promise<void> 
       });
       const asset = repo.getAsset(assetId);
       if (!updatedAdvice || !asset) throw notFound(`建议或持仓更新失败：${id}`);
-      return { advice: toAdviceItem(updatedAdvice), asset: toAssetDetail(asset, repo.listTransactions(assetId)) };
+      return { advice: toAdviceItemWithHolding(updatedAdvice), asset: toAssetDetail(asset, repo.listTransactions(assetId)) };
     });
   });
 }

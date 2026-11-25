@@ -203,6 +203,22 @@ run-started  → ( step | progress | text | metrics | tool-call | tool-result | 
 因此「池外」意味着该建议**跳过了「AI 标的分析」的质量分门槛**，界面据此提示用户先复核。
 标的的 `expectedReturn` 旁边新增 `expectedReturnHorizon`（预期多久到达，自由文本，≤40 字）。
 
+`AdviceItem` 还带回 `holding`（`AdviceHolding | null`）：该标的在「我的资产」里的持仓快照，
+口径与 `/api/assets` **完全一致**（同一个 `computePosition` 账本重放，不是前端另算一遍）：
+
+| 字段 | 含义 |
+| --- | --- |
+| `shares` / `avgCost` / `cost` | 当前持仓份额、成本均价、持仓成本合计（`shares × avgCost`） |
+| `price` / `marketValue` | 最新价（0 = 行情不可用）、持仓市值 |
+| `unrealizedPnl` / `unrealizedPnlPct` | 浮动盈亏与比例 |
+| `currency` | 持仓币种（与建议币种一致，便于直接格式化） |
+
+- **买入建议**：`holding=null` 表示尚未持有（本次是新开仓）；非空表示已持有（本次是加仓）。
+- **卖出建议**：`holding=null` 表示没有可卖份额（确认时会被账本一致性校验以 **409** 拒绝）；
+  非空表示最多可卖 `shares`，界面同时标出本次卖出占持仓比例与卖出后剩余。
+- 已清仓（`shares <= 0`）按未持有处理；期权建议的 `holding` 是**标的**的持仓（覆盖式卖 Call 的担保来源）。
+- `price = 0`（行情未刷新）时界面**不展示**浮动盈亏：此时账本口径会算出 −100%，那是数据缺失而不是真实亏损。
+
 **与打新的关系**：流水线多了一步「打新分析」（可在定时任务里单独开关，见 §2），并且汇总提示词里带上
 当前在招的新股与用户已登记的申购，要求模型把「打新占用现金」与月度预算一起考虑。打新结论**不写成
 `advice` 行**（建议确认会直接写资产，不适合承载「建议申购」这类尚未成交的标的），而是落在
@@ -213,7 +229,7 @@ run-started  → ( step | progress | text | metrics | tool-call | tool-result | 
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/advice` | `{ items: AdviceItem[], budget: BudgetStatus }`；`?status=pending\|confirmed\|rejected` |
+| GET | `/api/advice` | `{ items: AdviceItem[], budget: BudgetStatus }`；`?status=pending\|confirmed\|rejected`。每条建议都带 `holding`（我的持仓快照，见上） |
 | POST | `/api/advice/generate` | **AI 投资建议**（SSE）：先跑资产分析 → 标的分析 → **打新分析** → 汇总生成建议（受预算约束） |
 | POST | `/api/advice/:id/reject` | 驳回（本次不采纳）→ `AdviceItem`（`status=rejected`） |
 | POST | `/api/advice/:id/confirm` | 入参 `ConfirmAdviceInput`（实际份额/单价/日期）→ `{ advice: AdviceItem, asset: AssetDetail }`，写入交易并更新持仓。**与 `/api/assets/:id/transactions` 同源校验**：卖出份额超过持仓、或卖出日期早于可用持仓形成时间 → **409 CONFLICT**。仅用于股票建议：`instrument='option'` 的建议一律 **400** 并指向下面的期权端点 |

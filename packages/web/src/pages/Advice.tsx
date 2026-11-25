@@ -12,11 +12,23 @@ import {
   OPTION_STRATEGY_LABELS,
   OPTION_TYPE_LABELS,
 } from '@aia/shared';
-import type { AdviceItem, AdviceOutcome, IpoOffer } from '@aia/shared';
+import type { AdviceHolding, AdviceItem, AdviceOutcome, IpoOffer } from '@aia/shared';
 import { api } from '../api/client';
 import { useAgentActivity, useAgentRefresh } from '../api/agentActivity';
 import { toApiError, useAsync } from '../api/hooks';
-import { fmtDate, fmtDateTime, fmtMoney, fmtNum, fmtPct, fmtPrice, fmtShares, pnlClass, safeNumber, todayIso } from '../format';
+import {
+  fmtDate,
+  fmtDateTime,
+  fmtMoney,
+  fmtNum,
+  fmtPct,
+  fmtPrice,
+  fmtShares,
+  fmtSignedMoney,
+  pnlClass,
+  safeNumber,
+  todayIso,
+} from '../format';
 import { ConfirmOptionAdviceDialog } from './ConfirmOptionAdviceDialog';
 import {
   OPTION_STRATEGY_TONE,
@@ -287,6 +299,11 @@ export function AdvicePage() {
                 <tr>
                   <th>资产名称</th>
                   <th>建议</th>
+                  {/* 处理建议前先看「我现在有没有、有多少、成本多少、浮亏多少」：
+                      买入据此判断新开仓/加仓，卖出据此判断能不能卖得掉。 */}
+                  <th style={{ width: 210 }} title="来自「我的资产」的实时持仓快照：买入看是否已持有，卖出看可卖份额是否足够">
+                    我的持仓
+                  </th>
                   <th className="num">目标份额</th>
                   <th className="num">目标单价</th>
                   <th className="num">建议金额</th>
@@ -333,6 +350,9 @@ export function AdvicePage() {
                       <td>
                         <Badge tone={item.action === 'buy' ? 'buy' : 'sell'}>{item.action === 'buy' ? '买入' : '卖出'}</Badge>
                       </td>
+                      <td>
+                        <AdviceHoldingCell item={item} />
+                      </td>
                       <td className="num">{fmtShares(item.targetShares)}</td>
                       <td className="num">{fmtPrice(item.targetPrice, item.currency)}</td>
                       <td className="num">{fmtMoney(item.amount, item.currency)}</td>
@@ -372,7 +392,7 @@ export function AdvicePage() {
                         ) : (
                           <div className="right tiny mute nowrap">
                             {item.status === 'confirmed'
-                              ? `已买入 ${fmtShares(item.executedShares)} @ ${fmtPrice(item.executedPrice, item.currency)}`
+                              ? `已${item.action === 'buy' ? '买入' : '卖出'} ${fmtShares(item.executedShares)} @ ${fmtPrice(item.executedPrice, item.currency)}`
                               : '已驳回'}
                             {item.decidedAt && <div>{fmtDateTime(item.decidedAt)}</div>}
                           </div>
@@ -806,6 +826,148 @@ function summarizeReason(reason: string): string {
   return text || reason;
 }
 
+/* ─────────────────────── 「我的持仓」单元格（买卖共用） ─────────────────────── */
+
+/** 持仓单位：股票用「股」，基金（ETF / 场外基金）用「份」。 */
+function holdingUnit(item: AdviceItem): string {
+  return item.type === 'stock' ? '股' : '份';
+}
+
+/**
+ * 每条建议都必须回答「这个标的我现在有没有、有多少、成本多少、浮动盈亏多少」。
+ *
+ * - 买入：`holding=null` → 未持有（新开仓）；非空 → 已持有（加仓），并给出买入后总份额。
+ * - 卖出：`holding=null` → 没有可卖份额（确认时会被账本校验拦下）；非空 → 可卖份额，
+ *   并标出本次卖出占持仓比例与卖出后剩余；卖出量 > 持仓时用红色明示「无法执行」。
+ *
+ * 行情未刷新（`price<=0`）时不展示浮动盈亏：账本口径此时会算出 -100%，那是数据
+ * 缺失而不是真实亏损，宁可显示「待行情」。
+ */
+export function AdviceHoldingCell(props: { item: AdviceItem }) {
+  const { item } = props;
+  const holding = item.holding;
+  const unit = holdingUnit(item);
+
+  if (!holding) {
+    const pending = item.status === 'pending';
+    const isBuy = item.action === 'buy';
+    // 已确认的卖出把仓位卖光后 holding 会变成 null：这时不能再说「没有可卖份额，
+    // 确认时会被拦下」——那条建议已经成功执行了。已驳回同理，只说明未执行。
+    const statusText = !pending
+      ? item.status === 'confirmed'
+        ? `本次已成交 ${fmtShares(item.executedShares ?? item.targetShares)} ${unit}`
+        : '建议未执行（已驳回）'
+      : isBuy
+        ? '确认后自动写入我的资产'
+        : '没有可卖份额，确认时会被账本校验拦下';
+    return (
+      <div className="tiny">
+        <div className="center gap-2 wrap">
+          <Badge tone={pending && !isBuy ? 'warn' : 'default'}>
+            {item.status === 'confirmed' && !isBuy ? '已清仓' : '未持有'}
+          </Badge>
+          {pending && isBuy && <span className="mute">新开仓</span>}
+        </div>
+        <div className={pending && !isBuy ? 'neg' : 'mute'}>{statusText}</div>
+      </div>
+    );
+  }
+
+  const held = holding.shares;
+  // 已确认 / 已驳回的建议不再给出「本次买入后共多少」：确认后 holding 已经是
+  // 成交后的持仓，再叠加一次 targetShares 会重复计数；驳回的建议则根本没执行。
+  const pending = item.status === 'pending';
+  const oversell = pending && item.action === 'sell' && item.targetShares > held + 1e-6;
+  const soldPct = held > 0 ? (item.targetShares / held) * 100 : 0;
+  const remaining = Math.max(0, held - item.targetShares);
+  const priced = holding.price > 0;
+
+  return (
+    <div className="tiny" title={holdingHint(item, holding)}>
+      <div className="center gap-2 wrap">
+        <Badge tone="manual">{item.action === 'buy' ? '已持有' : '持有'}</Badge>
+        <span className="strong">
+          {fmtShares(held)} {unit}
+        </span>
+      </div>
+      <div className="mute">
+        成本 {fmtPrice(holding.avgCost, holding.currency)}/{unit} · 合计 {fmtMoney(holding.cost, holding.currency)}
+      </div>
+      {priced ? (
+        <div className={pnlClass(holding.unrealizedPnl)}>
+          浮动 {fmtSignedMoney(holding.unrealizedPnl, holding.currency)}（{fmtPct(holding.unrealizedPnlPct)}）
+        </div>
+      ) : (
+        <div className="mute">浮动盈亏待行情刷新</div>
+      )}
+      {pending ? (
+        item.action === 'buy' ? (
+          <div className="mute">
+            本次买入 {fmtShares(item.targetShares)} {unit}，买入后共 {fmtShares(held + item.targetShares)} {unit}
+          </div>
+        ) : (
+          <div className={oversell ? 'neg' : 'mute'}>
+            {oversell
+              ? `建议卖出 ${fmtShares(item.targetShares)} ${unit}，超过持仓 ${fmtShares(held)} ${unit}（无法执行）`
+              : `本次卖出 ${fmtShares(item.targetShares)} ${unit}（占 ${fmtPct(soldPct, 1, false)}），卖出后剩 ${fmtShares(remaining)} ${unit}`}
+          </div>
+        )
+      ) : (
+        <div className="mute">
+          {item.status === 'confirmed'
+            ? `本次已成交 ${fmtShares(item.executedShares ?? item.targetShares)} ${unit}`
+            : '建议未执行（已驳回）'}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 悬浮口径说明：把持仓成本、现价与市值摊开，避免「成本」被误读成现价。 */
+function holdingHint(item: AdviceItem, holding: AdviceHolding): string {
+  const unit = holdingUnit(item);
+  const parts = [
+    `我的持仓：${fmtShares(holding.shares)} ${unit}`,
+    `成本均价 ${fmtPrice(holding.avgCost, holding.currency)}/${unit}`,
+    `持仓成本 ${fmtMoney(holding.cost, holding.currency)}`,
+  ];
+  if (holding.price > 0) {
+    parts.push(
+      `现价 ${fmtPrice(holding.price, holding.currency)}`,
+      `市值 ${fmtMoney(holding.marketValue, holding.currency)}`,
+      `浮动盈亏 ${fmtSignedMoney(holding.unrealizedPnl, holding.currency)}（${fmtPct(holding.unrealizedPnlPct)}）`,
+    );
+  } else {
+    parts.push('现价不可用（行情未刷新），浮动盈亏暂不展示');
+  }
+  const oversell = item.status === 'pending' && item.action === 'sell' && item.targetShares > holding.shares + 1e-6;
+  if (item.status !== 'pending') {
+    parts.push(
+      item.status === 'confirmed'
+        ? `本次已成交 ${fmtShares(item.executedShares ?? item.targetShares)} ${unit}`
+        : '本条建议未执行（已驳回）',
+    );
+  } else {
+    parts.push(
+      item.action === 'sell'
+        ? oversell
+          ? `本次卖出 ${fmtShares(item.targetShares)} ${unit}，超过持仓 ${fmtShares(holding.shares)} ${unit}（无法执行）`
+          : `本次卖出 ${fmtShares(item.targetShares)} ${unit}，卖出后剩 ${fmtShares(Math.max(0, holding.shares - item.targetShares))} ${unit}`
+        : `本次买入 ${fmtShares(item.targetShares)} ${unit}，买入后共 ${fmtShares(holding.shares + item.targetShares)} ${unit}`,
+    );
+  }
+  return parts.join(' · ');
+}
+
+/** 期权卡片里的「标的持仓」副标题：只讲成本与浮动盈亏，担保细节仍由担保占用那一格负责。 */
+function optionHoldingText(item: AdviceItem): string {
+  const holding = item.holding;
+  if (!holding) return '未持有该标的';
+  const cost = `成本 ${fmtPrice(holding.avgCost, holding.currency)}`;
+  if (holding.price <= 0) return `${cost} · 浮动盈亏待行情`;
+  return `${cost} · 浮动 ${fmtSignedMoney(holding.unrealizedPnl, holding.currency)}（${fmtPct(holding.unrealizedPnlPct)}）`;
+}
+
 /* ─────────────────────── 期权卖权建议卡片（独立视觉） ─────────────────────── */
 
 /** 卡片里的单个指标块（与 stat-card 区分：这里是同一张卡片内部的读数）。 */
@@ -913,6 +1075,13 @@ export function OptionAdviceCard(props: {
           sub={assignmentProbabilityHint(item.market)}
         />
         <OptionMetric label={collateralLabel} value={collateralValue} sub={optionCollateralText(plan)} />
+        {/* 标的持仓：覆盖式卖 Call 的担保来源；未持有时明确写出来，避免用户以为「卖 Call 不用持股」。 */}
+        <OptionMetric
+          label="标的持仓（我的资产）"
+          value={item.holding ? `${fmtShares(item.holding.shares)} 股` : '未持有'}
+          sub={optionHoldingText(item)}
+          tone={item.holding && item.holding.price > 0 ? pnlClass(item.holding.unrealizedPnl) : undefined}
+        />
       </div>
 
       <div className="tiny mute mt-2">{liquidityText(metrics.liquidityScore)} · 盈亏平衡价 {fmtPrice(metrics.breakeven, currency)}</div>
@@ -1029,6 +1198,7 @@ function ConfirmAdviceDialog(props: { item: AdviceItem | null; onClose: () => vo
               </span>
               <span className="mute">{fmtMoney(item.amount, item.currency)}</span>
             </div>
+            <HoldingContext item={item} plannedShares={safeNumber(shares, item.targetShares)} />
             {item.reason && (
               <div className="mt-2">
                 <Markdown text={item.reason} variant="compact" />
@@ -1057,5 +1227,56 @@ function ConfirmAdviceDialog(props: { item: AdviceItem | null; onClose: () => vo
         </>
       )}
     </Modal>
+  );
+}
+
+/**
+ * 确认弹窗里的持仓上下文：确认前必须能看到「卖不卖得掉 / 买入后变多少」。
+ *
+ * 卖出份额超过持仓时，后端会以 409 拒绝；这里提前用同一口径（shares > held）
+ * 标红，避免用户填完才发现。
+ */
+function HoldingContext(props: { item: AdviceItem; plannedShares: number }) {
+  const { item, plannedShares } = props;
+  const holding = item.holding;
+  const unit = holdingUnit(item);
+
+  if (!holding) {
+    return (
+      <div className={`mt-2 tiny ${item.action === 'sell' ? 'neg' : 'mute'}`}>
+        {item.action === 'sell'
+          ? '我的持仓：未持有该标的，没有可卖份额，确认会被账本校验拒绝。'
+          : '我的持仓：未持有该标的（确认后自动新建仓）。'}
+      </div>
+    );
+  }
+
+  const oversell = item.action === 'sell' && plannedShares > holding.shares + 1e-6;
+  return (
+    <div className="mt-2 tiny">
+      <span className="mute">我的持仓：</span>
+      <span className="strong">
+        {fmtShares(holding.shares)} {unit}
+      </span>
+      <span className="mute">
+        {' '}
+        · 成本 {fmtPrice(holding.avgCost, holding.currency)}/{unit} · 合计 {fmtMoney(holding.cost, holding.currency)}
+      </span>
+      {holding.price > 0 ? (
+        <span className={pnlClass(holding.unrealizedPnl)}>
+          {' '}
+          · 浮动 {fmtSignedMoney(holding.unrealizedPnl, holding.currency)}（{fmtPct(holding.unrealizedPnlPct)}）
+        </span>
+      ) : (
+        <span className="mute"> · 浮动盈亏待行情刷新</span>
+      )}
+      <div className={oversell ? 'neg' : 'mute'}>
+        {item.action === 'sell'
+          ? oversell
+            ? `本次卖出 ${fmtShares(plannedShares)} ${unit} 超过持仓，确认会被拒绝`
+            : `本次卖出后剩 ${fmtShares(Math.max(0, holding.shares - plannedShares))} ${unit}`
+          : `本次买入后共 ${fmtShares(holding.shares + plannedShares)} ${unit}`}
+      </div>
+    </div>
   );
 }

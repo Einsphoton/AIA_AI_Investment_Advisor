@@ -115,6 +115,7 @@ const hkPutAdvice: AdviceItem = {
   decidedAt: null,
   executedShares: null,
   executedPrice: null,
+  holding: null,
   option: hkPutPlan,
 };
 

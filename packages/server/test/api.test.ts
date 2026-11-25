@@ -930,6 +930,93 @@ test('advice: 列表+预算、驳回、确认写入交易', async () => {
   assert.equal(notFoundRes.statusCode, 404);
 });
 
+test('advice: 每条建议都带回「我的持仓」快照（买入=是否已持有；卖出=可卖份额/成本/浮动盈亏）', async () => {
+  const asset = json(
+    await app.inject({
+      method: 'POST',
+      url: '/api/assets',
+      payload: { code: 'MSFT', market: 'US', type: 'stock', name: '微软', shares: 10, price: 50, tradeDate: day(2) },
+    }),
+  );
+  // 行情由测试直接写入：离线模式下 quote 为 0，浮动盈亏会全是 -100%（不是本用例要验的口径）。
+  repo.updateAsset(asset.id, { price: 60 });
+
+  const buyId = crypto.randomUUID();
+  repo.createAdvice({
+    id: buyId,
+    batchId: 'batch-holding',
+    assetId: asset.id,
+    watchItemId: null,
+    assetName: asset.name,
+    code: 'MSFT',
+    market: 'US',
+    type: 'stock',
+    action: 'buy',
+    targetShares: 5,
+    targetPrice: 62,
+    currency: 'USD',
+    reason: '加仓',
+    confidence: 0.7,
+    status: 'pending',
+    createdAt: `${day(2)}T10:00:00.000+08:00`,
+  });
+  const sellId = crypto.randomUUID();
+  repo.createAdvice({
+    id: sellId,
+    batchId: 'batch-holding',
+    assetId: asset.id,
+    watchItemId: null,
+    assetName: asset.name,
+    code: 'MSFT',
+    market: 'US',
+    type: 'stock',
+    action: 'sell',
+    targetShares: 4,
+    targetPrice: 61,
+    currency: 'USD',
+    reason: '减仓',
+    confidence: 0.6,
+    status: 'pending',
+    createdAt: `${day(2)}T10:05:00.000+08:00`,
+  });
+  // 池外建议：我的资产里没有这个标的，holding 必须是 null（前端据此显示「未持有」）。
+  const externalId = crypto.randomUUID();
+  repo.createAdvice({
+    id: externalId,
+    batchId: 'batch-holding',
+    assetId: null,
+    watchItemId: null,
+    assetName: '英伟达',
+    code: 'NVDA',
+    market: 'US',
+    type: 'stock',
+    action: 'buy',
+    targetShares: 2,
+    targetPrice: 180,
+    currency: 'USD',
+    reason: '机会',
+    confidence: 0.5,
+    status: 'pending',
+    createdAt: `${day(2)}T10:10:00.000+08:00`,
+  });
+
+  const list = json(await app.inject({ method: 'GET', url: '/api/advice?status=pending' }));
+  const buy = list.items.find((item: { id: string }) => item.id === buyId);
+  const sell = list.items.find((item: { id: string }) => item.id === sellId);
+  const external = list.items.find((item: { id: string }) => item.id === externalId);
+
+  assert.equal(buy.holding.assetId, asset.id);
+  assert.equal(buy.holding.shares, 10, '买入建议必须给出已有份额');
+  assert.equal(buy.holding.avgCost, 50, '成本按加权平均成本口径');
+  assert.equal(buy.holding.cost, 500);
+  assert.equal(buy.holding.price, 60);
+  assert.equal(buy.holding.unrealizedPnl, 100, '浮动盈亏 = 市值 − 持仓成本');
+  assert.equal(buy.holding.unrealizedPnlPct, 20);
+  assert.equal(sell.holding.shares, 10, '卖出建议同样要给出可卖份额');
+  assert.equal(sell.holding.unrealizedPnl, 100);
+  assert.equal(external.holding, null, '未持有的标的不应伪造持仓');
+});
+
 test('dashboard: 返回 DashboardPayload 全部字段并降级 indices', async () => {
   await app.inject({
     method: 'POST',

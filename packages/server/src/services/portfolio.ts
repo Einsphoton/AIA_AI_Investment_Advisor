@@ -18,6 +18,7 @@ import {
   FX_FALLBACK_INTO_CNY,
   MARKET_CURRENCY,
   MARKETS,
+  type AdviceHolding,
   type AdviceItem,
   type AgentRunSummary,
   type AssetDetail,
@@ -242,7 +243,21 @@ export function toWatchItem(row: WatchRow): WatchItem {
   };
 }
 
-export function toAdviceItem(row: AdviceRow): AdviceItem {
+export function toAdviceHolding(summary: AssetSummary): AdviceHolding {
+  return {
+    assetId: summary.id,
+    shares: summary.shares,
+    avgCost: summary.avgCost,
+    cost: summary.cost,
+    price: summary.price,
+    marketValue: summary.marketValue,
+    unrealizedPnl: summary.unrealizedPnl,
+    unrealizedPnlPct: summary.unrealizedPnlPct,
+    currency: summary.currency,
+  };
+}
+
+export function toAdviceItem(row: AdviceRow, holding: AdviceHolding | null = null): AdviceItem {
   return {
     id: row.id,
     batchId: row.batchId,
@@ -271,6 +286,8 @@ export function toAdviceItem(row: AdviceRow): AdviceItem {
     decidedAt: row.decidedAt,
     executedShares: row.executedShares === null ? null : round4(toNumber(row.executedShares)),
     executedPrice: row.executedPrice === null ? null : round4(toNumber(row.executedPrice)),
+    // 持仓快照由调用方（能访问 repo 的路由层）传入：本模块保持纯函数，便于被备份/测试复用。
+    holding,
     // 卖权方案：`instrument='option'` 时非空（合约条件、服务端算好的指标与数据口径）。
     option: row.option ?? null,
   };
