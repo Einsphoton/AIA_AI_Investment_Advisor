@@ -57,6 +57,9 @@ export interface Draft {
   budgetCN: string;
   budgetHK: string;
   budgetUS: string;
+  /** 月投资预算：卖出是否返还当月额度（默认 false = 卖出不释放预算）。 */
+  sellRefund: boolean;
+  /** 是否按预算闸门拦截买入建议（与「卖出返还」是两个独立开关）。 */
   enforceBudget: boolean;
   watchlistCandidateLimit: string;
   /** P3：连续确认退役多少次后自动移除标的；0 = 只标记不删除。 */
@@ -154,6 +157,7 @@ export function toDraft(settings: Settings): Draft {
     budgetCN: String(settings.budget?.CN ?? DEFAULT_BUDGET.CN),
     budgetHK: String(settings.budget?.HK ?? DEFAULT_BUDGET.HK),
     budgetUS: String(settings.budget?.US ?? DEFAULT_BUDGET.US),
+    sellRefund: settings.budget?.sellRefund === true,
     enforceBudget: settings.enforceBudget,
     watchlistCandidateLimit: String(settings.watchlistCandidateLimit ?? 5),
     watchlistRetireDeleteRuns: String(settings.watchlistRetireDeleteRuns ?? 3),
@@ -249,6 +253,7 @@ export function buildInput(draft: Draft, base: Draft): SettingsInput {
   if (draft.budgetCN !== base.budgetCN) budget.CN = parseNumber('A股预算', draft.budgetCN);
   if (draft.budgetHK !== base.budgetHK) budget.HK = parseNumber('港股预算', draft.budgetHK);
   if (draft.budgetUS !== base.budgetUS) budget.US = parseNumber('美股预算', draft.budgetUS);
+  if (draft.sellRefund !== base.sellRefund) budget.sellRefund = draft.sellRefund;
   if (Object.keys(budget).length > 0) input.budget = budget;
 
   if (draft.enforceBudget !== base.enforceBudget) input.enforceBudget = draft.enforceBudget;

@@ -2118,3 +2118,69 @@ test('agent/retry：无调度器时返回 pending=null；已自动续跑成功�
   const missing = await app.inject({ method: 'POST', url: '/api/agent/runs/does-not-exist/resume' });
   assert.equal(missing.statusCode, 404);
 });
+
+/* ───────────────────── 月投资预算：卖出返还（sellRefund） ───────────────────── */
+
+/**
+ * 契约（2026-11）：`budget.sellRefund` 默认 false —— 卖出不释放预算；开启后当月
+ * 卖出成交额冲抵本月已用额度（净买入计），`refund` 如实返回冲抵额。
+ * 这里验证 HTTP 接线（PUT 持久化 + GET /api/budget 口径），纯数学在 portfolio.test.ts。
+ */
+test('预算：sellRefund 开关决定卖出是否返还当月额度（API 端到端）', async () => {
+  const usBudget = async (): Promise<any> => {
+    const body = json(await app.inject({ method: 'GET', url: '/api/budget' }));
+    return body.markets.find((item: any) => item.market === 'US');
+  };
+
+  await app.inject({ method: 'PUT', url: '/api/settings', payload: { budget: { US: 10000 } } });
+  const before = await usBudget();
+
+  const created = await app.inject({
+    method: 'POST',
+    url: '/api/assets',
+    payload: {
+      code: 'ZZREFUND',
+      market: 'US',
+      type: 'stock',
+      name: '预算返还测试',
+      shares: 10,
+      price: 100,
+      tradeDate: day(2),
+    },
+  });
+  assert.equal(created.statusCode, 200);
+  const asset = json(created);
+
+  const afterBuy = await usBudget();
+  assert.equal(afterBuy.spent - before.spent, 1000, '建仓买入 1000 必须计入当月已用');
+  assert.equal(afterBuy.refund, 0, '默认关闭卖出返还');
+
+  const sold = await app.inject({
+    method: 'POST',
+    url: `/api/assets/${asset.id}/transactions`,
+    payload: { kind: 'sell', shares: 2, price: 100, tradeDate: day(3) },
+  });
+  assert.equal(sold.statusCode, 200);
+
+  // 默认口径：卖出不释放预算（与 docs/API.md §6 的历史契约一致）。
+  const stillSpent = await usBudget();
+  assert.equal(stillSpent.spent, afterBuy.spent, '默认卖出不释放预算');
+  assert.equal(stillSpent.refund, 0);
+
+  // 开启后：卖出的 200 冲抵本月已用额度。
+  const enabled = await app.inject({ method: 'PUT', url: '/api/settings', payload: { budget: { sellRefund: true } } });
+  assert.equal(enabled.statusCode, 200);
+  assert.equal(json(enabled).budget.sellRefund, true, '设置必须回读');
+  assert.equal(json(await app.inject({ method: 'GET', url: '/api/settings' })).budget.sellRefund, true);
+
+  const refunded = await usBudget();
+  assert.equal(refunded.refund, 200);
+  assert.equal(refunded.spent, afterBuy.spent - 200);
+  assert.equal(refunded.remaining, afterBuy.remaining + 200, '返还只退回已用额度');
+  assert.equal(refunded.budget, afterBuy.budget, '预算总额不受卖出影响');
+
+  // 清理：删掉测试资产（连带流水）并恢复默认口径，避免影响后续用例。
+  await app.inject({ method: 'DELETE', url: `/api/assets/${asset.id}` });
+  await app.inject({ method: 'PUT', url: '/api/settings', payload: { budget: { US: 1000, sellRefund: false } } });
+  assert.equal((await usBudget()).refund, 0);
+});

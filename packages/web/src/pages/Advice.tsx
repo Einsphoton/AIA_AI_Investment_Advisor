@@ -246,6 +246,7 @@ export function AdvicePage() {
                   </div>
                   <div className="stat-sub">
                     已用 {fmtPct(row.usedPct, 1, false)} · 剩余 {fmtMoney(row.remaining, row.currency, 0)}
+                    {row.refund > 0 && <> · 卖出返还 {fmtMoney(row.refund, row.currency, 0)}</>}
                   </div>
                   <div className="mt-2">
                     <ProgressBar value={row.usedPct} max={100} />

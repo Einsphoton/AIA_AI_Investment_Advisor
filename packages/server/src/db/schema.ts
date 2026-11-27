@@ -26,6 +26,7 @@ export const SCHEMA_STATEMENTS: string[] = [
      budget_cny REAL NOT NULL DEFAULT 0,
      budget_hkd REAL NOT NULL DEFAULT 0,
      budget_usd REAL NOT NULL DEFAULT 0,
+     budget_sell_refund INTEGER NOT NULL DEFAULT 0,
      enforce_budget INTEGER NOT NULL DEFAULT 1,
      watchlist_candidate_limit INTEGER NOT NULL DEFAULT 5,
      watchlist_retire_delete_runs INTEGER NOT NULL DEFAULT 3,
@@ -503,6 +504,8 @@ export function migrateSchema(db: DatabaseSync): void {
   ensureColumn(db, 'settings', 'option_cash_usd', 'REAL NOT NULL DEFAULT 0');
   ensureColumn(db, 'settings', 'option_settle_mode', "TEXT NOT NULL DEFAULT 'auto'");
   ensureColumn(db, 'settings', 'option_run_with_pipeline', 'INTEGER NOT NULL DEFAULT 1');
+  // 月投资预算：卖出是否返还当月额度（2026-11 增）。老库补列 = 0（保持「卖出不释放预算」）。
+  ensureColumn(db, 'settings', 'budget_sell_refund', 'INTEGER NOT NULL DEFAULT 0');
 
   for (const statement of INDEX_STATEMENTS) db.exec(statement);
 }

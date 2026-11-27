@@ -137,6 +137,15 @@ export interface BudgetConfig {
   CN: number;
   HK: number;
   US: number;
+  /**
+   * 卖出是否返还当月预算（2026-11 新增，默认 `false` = 卖出不释放预算）。
+   *
+   * `true` 时：当月卖出成交额先冲抵当月买入成交额，`spent` 按净买入计
+   * （最多减到 0），因此 `remaining` 不会超过预算总额 —— 卖出只「退回」本月
+   * 已经占用的额度，不会凭空增加额度。契约里保留可选是为了兼容老备份/老客户端；
+   * `GET /api/settings` 始终返回明确的布尔值。
+   */
+  sellRefund?: boolean;
 }
 
 /* ──────────────────────────────── options ─────────────────────────────────── */
@@ -1105,6 +1114,12 @@ export interface MarketBudgetStatus {
   budget: number;
   spent: number;
   remaining: number;
+  /**
+   * 本月卖出成交额**实际冲抵**掉的已用额度（0 表示未启用卖出返还，或本月没有
+   * 买入可供冲抵）。始终 `0 <= refund <= 当月买入成交额`，因此
+   * `remaining = budget − spent <= budget`。
+   */
+  refund: number;
   /** remaining <= 0 */
   exhausted: boolean;
   /** Percent of budget consumed, 0–100+. */

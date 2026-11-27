@@ -11,6 +11,7 @@ import type {
   AdviceStatus,
   AgentRunKind,
   AgentRunStatus,
+  BudgetConfig,
   ChatRole,
   Creator,
   CrisisMeasure,
@@ -51,7 +52,7 @@ export interface StoredSettings {
   reportStyle: ReportStyle;
   llm: LlmConfig;
   dataSources: DataSourceConfig;
-  budget: { CN: number; HK: number; US: number };
+  budget: BudgetConfig;
   /** 定时任务列表（旧库的 `schedule_*` 单任务列会在读取时迁移到这个数组）。 */
   schedules: ScheduleTask[];
   enforceBudget: boolean;

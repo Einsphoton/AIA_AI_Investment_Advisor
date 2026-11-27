@@ -567,7 +567,13 @@ function applyImportedSettings(repo: Repo, payload: BackupPayload): void {
     if (imported.dataSources !== undefined) {
       patch.dataSources = sanitiseImportedDataSources(imported.dataSources);
     }
-    if (imported.budget !== undefined) patch.budget = imported.budget as StoredSettings['budget'];
+    if (imported.budget !== undefined) {
+      const budget = { ...(imported.budget as StoredSettings['budget']) };
+      // 老备份没有 sellRefund：删掉这个键，saveSettings 会保留当前值而不是重置成 false。
+      // 非布尔值（手改过的 JSON）也不直接落库，避免 'false' 这类字符串被当成真值。
+      if (typeof budget.sellRefund !== 'boolean') delete budget.sellRefund;
+      patch.budget = budget;
+    }
     if (imported.schedules !== undefined) {
       // 整体替换；坏条目由 repo 的归一化丢弃。
       patch.schedules = Array.isArray(imported.schedules) ? (imported.schedules as StoredSettings['schedules']) : [];

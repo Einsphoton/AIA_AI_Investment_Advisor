@@ -325,6 +325,7 @@ export async function runAssetAnalysis(context: PipelineContext): Promise<AgentR
       币种: market.currency,
       预算: market.budget,
       已用: market.spent,
+      卖出返还: market.refund,
       剩余: market.remaining,
       已用尽: market.exhausted,
     })),

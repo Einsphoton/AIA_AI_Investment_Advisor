@@ -7,8 +7,11 @@
  * with the UI. The only thing added here is the `enforceBudget` switch
  * (docs/API.md §2: "Whether budget enforcement blocks new buy advice").
  *
- * Rule recap: `spent = buys − sells`, `remaining = budget − buys + sells`
- * (clamped at 0 for display), per natural month and per market currency.
+ * Rule recap: by default `spent = buys`, `remaining = budget − buys`. When the
+ * user enables `budget.sellRefund` (设置 → 月投资预算), this month's sells first
+ * offset this month's buys: `spent = buys − min(sells, buys)` (never negative,
+ * `remaining` never exceeds the configured budget). Per natural month and per
+ * market currency.
  *
  * Owner: agent-engine.
  */
@@ -37,6 +40,7 @@ export function computeBudgetStatus(repo: Repo): BudgetStatus {
 /** Human-readable market label for prompts/tool output. */
 export function budgetLine(status: MarketBudgetStatus): string {
   const state = status.exhausted ? '预算已用尽（禁止买入）' : '可买入';
-  const spentNote = status.spent < 0 ? '净卖出' : '已用';
-  return `${status.market}：预算 ${status.budget} ${status.currency}，${spentNote} ${status.spent}，剩余 ${status.remaining}（${state}）`;
+  // 开启「卖出返还」时把冲抵额一并说清，避免模型把 spent 的下降当成统计错误。
+  const refundNote = status.refund > 0 ? `（已扣回卖出返还 ${status.refund}）` : '';
+  return `${status.market}：预算 ${status.budget} ${status.currency}，已用 ${status.spent}${refundNote}，剩余 ${status.remaining}（${state}）`;
 }

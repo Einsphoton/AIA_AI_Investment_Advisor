@@ -86,7 +86,13 @@ const settingsInputSchema = z.object({
   llm: llmSchema.optional(),
   dataSources: dataSourcesSchema.optional(),
   budget: z
-    .object({ CN: z.number().min(0).optional(), HK: z.number().min(0).optional(), US: z.number().min(0).optional() })
+    .object({
+      CN: z.number().min(0).optional(),
+      HK: z.number().min(0).optional(),
+      US: z.number().min(0).optional(),
+      // 卖出是否返还当月预算额度（2026-11 新增；缺省 = false，老客户端行为不变）。
+      sellRefund: z.boolean().optional(),
+    })
     .optional(),
   // 定时任务：**整体替换**（与 mcpServers 同语义，空数组 = 不排程）。每个任务自带
   // 触发方式与要跑的步骤；模式里没有 off —— 停用是任务自己的 enabled。

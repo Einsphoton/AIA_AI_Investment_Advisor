@@ -249,6 +249,46 @@ test('预算：契约口径（买 10@10、卖 5@200 → spent=100）', () => {
   assert.equal(cn.exhausted, false);
 });
 
+test('预算：开启 sellRefund 后卖出返还当月已用额度（净买入计，最多退回预算总额）', () => {
+  const assets = [assetRow({ id: 'a-cn', market: 'CN' })];
+
+  // 买 1000、卖 360 → 实际返还 360，已用 640。
+  const partial = [
+    tx('buy', 100, 10, '2026-10-02', 'a-cn'),
+    tx('sell', 30, 12, '2026-10-09', 'a-cn'),
+  ];
+  const cn = computeBudgetStatus(assets, partial, { CN: 5000, HK: 0, US: 0, sellRefund: true }, '2026-10').markets[0]!;
+  assert.equal(cn.refund, 360);
+  assert.equal(cn.spent, 640);
+  assert.equal(cn.remaining, 4360);
+  assert.equal(cn.usedPct, 12.8);
+
+  // 关闭时口径不变：卖出不影响预算。
+  const off = computeBudgetStatus(assets, partial, { CN: 5000, HK: 0, US: 0, sellRefund: false }, '2026-10').markets[0]!;
+  assert.equal(off.refund, 0);
+  assert.equal(off.spent, 1000);
+  assert.equal(off.remaining, 4000);
+
+  // 卖出多于本月买入：只返还已用部分，remaining 不会超过预算总额。
+  const oversell = [
+    tx('buy', 10, 10, '2026-10-02', 'a-cn'), // 100
+    tx('sell', 100, 10, '2026-10-09', 'a-cn'), // 1000
+  ];
+  const capped = computeBudgetStatus(assets, oversell, { CN: 5000, HK: 0, US: 0, sellRefund: true }, '2026-10').markets[0]!;
+  assert.equal(capped.refund, 100);
+  assert.equal(capped.spent, 0);
+  assert.equal(capped.remaining, 5000);
+  assert.equal(capped.usedPct, 0);
+  assert.equal(capped.exhausted, false);
+
+  // 本月没有买入时卖出旧持仓：不产生返还（只统计自然月内的买卖）。
+  const legacy = [tx('sell', 100, 10, '2026-10-09', 'a-cn'), tx('buy', 100, 10, '2026-09-20', 'a-cn')];
+  const noBuy = computeBudgetStatus(assets, legacy, { CN: 5000, HK: 0, US: 0, sellRefund: true }, '2026-10').markets[0]!;
+  assert.equal(noBuy.refund, 0);
+  assert.equal(noBuy.spent, 0);
+  assert.equal(noBuy.remaining, 5000);
+});
+
 test('预算：超支时 remaining 为负且 exhausted=true', () => {
   const assets = [assetRow({ id: 'a-cn', market: 'CN' })];
   const txs = [tx('buy', 1000, 1, '2026-10-02', 'a-cn')]; // 1000 > 50

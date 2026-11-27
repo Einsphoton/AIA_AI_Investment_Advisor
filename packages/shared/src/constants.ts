@@ -925,7 +925,7 @@ export const DEFAULT_DATA_SOURCES: DataSourceConfig = {
   webSearch: { provider: 'auto', enabled: true },
 };
 
-export const DEFAULT_BUDGET: BudgetConfig = { CN: 5000, HK: 5000, US: 1000 };
+export const DEFAULT_BUDGET: BudgetConfig = { CN: 5000, HK: 5000, US: 1000, sellRefund: false };
 
 /**
  * 新建定时任务时的默认模板（`id` 由前端生成）。

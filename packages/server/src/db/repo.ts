@@ -437,6 +437,7 @@ function rowToSettings(row: Row): StoredSettings {
       CN: toNumber(row.budget_cny, DEFAULT_BUDGET.CN),
       HK: toNumber(row.budget_hkd, DEFAULT_BUDGET.HK),
       US: toNumber(row.budget_usd, DEFAULT_BUDGET.US),
+      sellRefund: bool(row.budget_sell_refund, DEFAULT_BUDGET.sellRefund === true),
     },
     schedules: rowToSchedules(row),
     enforceBudget: bool(row.enforce_budget, DEFAULT_ENFORCE_BUDGET),
@@ -904,10 +905,10 @@ class SqliteRepo implements Repo {
       `INSERT INTO settings (
          id, persona, report_style, llm_base_url, llm_api_key, llm_model, llm_temperature, llm_max_tokens,
          llm_fast_model, llm_timeout_ms, llm_context_tokens, data_sources, tool_policy, mcp_servers, budget_cny,
-         budget_hkd, budget_usd, enforce_budget,
+         budget_hkd, budget_usd, budget_sell_refund, enforce_budget,
          watchlist_candidate_limit, watchlist_retire_delete_runs, schedule_mode, schedule_interval_minutes, schedule_daily_time,
          schedule_run_asset, schedule_run_watchlist, schedule_run_advice, schedules, last_run_at, updated_at
-       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
        ON CONFLICT(id) DO NOTHING`,
       DEFAULT_PERSONA,
       DEFAULT_REPORT_STYLE,
@@ -925,6 +926,7 @@ class SqliteRepo implements Repo {
       DEFAULT_BUDGET.CN,
       DEFAULT_BUDGET.HK,
       DEFAULT_BUDGET.US,
+      DEFAULT_BUDGET.sellRefund ? 1 : 0,
       DEFAULT_ENFORCE_BUDGET ? 1 : 0,
       DEFAULT_WATCHLIST_CANDIDATE_LIMIT,
       DEFAULT_WATCHLIST_RETIRE_DELETE_RUNS,
@@ -974,7 +976,7 @@ class SqliteRepo implements Repo {
          persona = ?, report_style = ?, llm_base_url = ?, llm_api_key = ?, llm_model = ?, llm_temperature = ?,
          llm_max_tokens = ?, llm_fast_model = ?, llm_timeout_ms = ?, llm_context_tokens = ?, data_sources = ?,
          tool_policy = ?, mcp_servers = ?, budget_cny = ?,
-         budget_hkd = ?, budget_usd = ?, enforce_budget = ?, watchlist_candidate_limit = ?,
+         budget_hkd = ?, budget_usd = ?, budget_sell_refund = ?, enforce_budget = ?, watchlist_candidate_limit = ?,
          watchlist_retire_delete_runs = ?, schedule_mode = ?,
          schedule_interval_minutes = ?, schedule_daily_time = ?, schedule_run_asset = ?, schedule_run_watchlist = ?,
          schedule_run_advice = ?, schedules = ?, option_cash_hkd = ?, option_cash_usd = ?,
@@ -996,6 +998,7 @@ class SqliteRepo implements Repo {
       merged.budget.CN,
       merged.budget.HK,
       merged.budget.US,
+      merged.budget.sellRefund === true ? 1 : 0,
       merged.enforceBudget ? 1 : 0,
       merged.watchlistCandidateLimit,
       merged.watchlistRetireDeleteRuns,

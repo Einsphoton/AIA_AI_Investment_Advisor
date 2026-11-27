@@ -520,12 +520,15 @@ export function DashboardPage() {
                   </div>
                   <div className="tiny mute mb-1">
                     {fmtMoney(item.spent, item.currency)} / {fmtMoney(item.budget, item.currency)}
+                    {item.refund > 0 && `（卖出返还 ${fmtMoney(item.refund, item.currency)}）`}
                   </div>
                   <ProgressBar value={item.usedPct} max={100} />
                 </div>
               ))}
             </div>
-            <div className="tiny mute mt-3">按自然月统计各市场买入成交额（按币种分别计算）。</div>
+            <div className="tiny mute mt-3">
+              按自然月统计各市场买入成交额（按币种分别计算）。开启「卖出返还预算」后按净买入计，卖出最多冲抵本月已用额度。
+            </div>
           </Card>
 
           <Card title="快捷入口">

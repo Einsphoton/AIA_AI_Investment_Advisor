@@ -368,14 +368,18 @@ const MONTH_RE = /^\d{4}-\d{2}$/;
  * Monthly budget usage per market, in each market's own currency
  * (docs/API.md §6, Lead ruling):
  *
- *   spent     = Σ buy 成交额 (shares × price, gross, fees excluded)
+ *   bought    = Σ buy 成交额 (shares × price, gross, fees excluded)
+ *   refund    = budget.sellRefund ? min(bought, Σ sell 成交额) : 0
+ *   spent     = bought − refund       (net buying; never negative)
  *   remaining = budget − spent        (may be negative; UI clamps for display)
  *   exhausted = remaining <= 0        →  budget = 0 means "do not invest this market
  *                                       this month"; overspending is true as well
  *   usedPct   = budget > 0 ? spent / budget × 100 : 100
  *
- * Sells deliberately do NOT release budget — otherwise a same-month round trip
- * could unlock unlimited buying power.
+ * Sells release budget only when the user explicitly enables
+ * `budget.sellRefund` (Settings → 月投资预算). Even then the refund is capped
+ * at what was actually spent this month, so a same-month round trip can recycle
+ * the budget but never inflate it beyond the configured amount.
  */
 export function computeBudgetStatus(
   assets: AssetRow[],
@@ -387,19 +391,29 @@ export function computeBudgetStatus(
   for (const asset of assets) marketByAsset.set(asset.id, asset.market);
 
   const buys: Record<Market, number> = { CN: 0, HK: 0, US: 0 };
+  const sells: Record<Market, number> = { CN: 0, HK: 0, US: 0 };
 
   const validMonth = MONTH_RE.test(month);
   for (const tx of txs) {
-    if (tx.kind !== 'buy') continue;
+    if (tx.kind !== 'buy' && tx.kind !== 'sell') continue;
     if (!validMonth || !tx.tradeDate.startsWith(month)) continue;
     const market = marketByAsset.get(tx.assetId);
     if (!market || !(market in buys)) continue;
-    buys[market] += toNumber(tx.shares) * toNumber(tx.price);
+    const turnover = toNumber(tx.shares) * toNumber(tx.price);
+    if (tx.kind === 'buy') buys[market] += turnover;
+    else sells[market] += turnover;
   }
+
+  // 设置缺省（老库 / 老备份）时保持「卖出不释放预算」的历史口径。
+  const sellRefund = budget?.sellRefund === true;
 
   const markets: MarketBudgetStatus[] = MARKETS.map((market) => {
     const budgetAmount = round4(toNumber(budget?.[market]));
-    const spent = round4(buys[market]);
+    const bought = round4(buys[market]);
+    // 卖出只「退回」本月已占用的额度，最多退到 0：卖出超过买入的部分不会把
+    // remaining 推到预算总额之上（否则卖出旧持仓就能凭空创造本月额度）。
+    const refund = sellRefund ? round4(Math.min(bought, round4(sells[market]))) : 0;
+    const spent = round4(bought - refund);
     const remaining = round4(budgetAmount - spent);
     return {
       market,
@@ -407,6 +421,7 @@ export function computeBudgetStatus(
       budget: budgetAmount,
       spent,
       remaining,
+      refund,
       // Lead-frozen semantics: exhausted keys off the SIGNED remaining, so
       // `budget = 0` means "do not invest in this market this month" (the buy
       // gate in agent/tools.ts only looks at `exhausted`). `usedPct` shows 100%

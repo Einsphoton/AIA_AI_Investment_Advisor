@@ -478,12 +478,21 @@ export function SettingsPage() {
             <Input inputMode="decimal" value={draft.budgetUS} onChange={(event) => patch({ budgetUS: event.target.value })} />
           </Field>
         </div>
-        <div className="mt-3">
+        <div className="mt-3" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <Checkbox
             checked={draft.enforceBudget}
             onChange={(checked) => patch({ enforceBudget: checked })}
             label="严格执行预算：预算耗尽的市场不再产生买入建议"
           />
+          <Checkbox
+            checked={draft.sellRefund}
+            onChange={(checked) => patch({ sellRefund: checked })}
+            label="卖出返还预算：当月卖出成交额冲抵本月已用额度（按净买入计）"
+          />
+        </div>
+        <div className="tiny mute mt-2">
+          关闭时（默认）卖出不释放预算。开启后卖出只「退回」本月已经占用的额度，最多退回到预算总额 ——
+          卖出多于买入的部分不会增加可用额度，也不会结转；该口径同时作用于仪表盘、AI 投资建议的预算展示与买入闸门（不改变交易账本）。
         </div>
       </Card>
 

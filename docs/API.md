@@ -64,6 +64,10 @@ run-started  → ( step | progress | text | metrics | tool-call | tool-result | 
 | GET | `/api/settings/data-sources` | 返回 `{ slots: {slot, market, kind, label, options: DataSourceCatalogueEntry[]}[], providers: DataSourceCatalogueEntry[] }` |
 | POST | `/api/settings/data-sources/probe` | 对当前启用的数据源做一次可用性探测，返回 `{ provider, ok, latencyMs, message }[]` |
 
+### 月投资预算（`Settings.budget`，2026-11 起带 `sellRefund`）
+
+`{ CN, HK, US, sellRefund? }`：三个市场各自的月度额度（本币），`sellRefund` 决定**卖出是否返还当月预算**（默认 `false`；完整口径见 §6）。`PUT /api/settings` 支持只传变化的字段，例如只关/开返还：`{ "budget": { "sellRefund": true } }`；不传金额时不会覆盖已存的三个预算值。
+
 ### 定时任务（`Settings.schedules`，数组）
 
 2026-10 起定时任务是**数组**（旧版的单个 `Settings.schedule` + 全局 `mode='off'` 已移除）：
@@ -254,12 +258,14 @@ run-started  → ( step | progress | text | metrics | tool-call | tool-result | 
 | 观测窗口 | 90 自然日，到期冻结为 `status='expired'`，不再随行情漂移 |
 | 触发 | 界面「刷新追踪」按钮，或调度器 tick（`mode != off` 时每次顺带跑一次）。失败只降级为 `warnings`，不 5xx |
 
-**预算规则**（2026-10 修订，口径唯一）：
-- `spent` = 该市场**本月买入成交额**（gross，不含手续费，按市场本位币计）。
-- **卖出不释放预算**：否则同月内可通过反复买卖无限"解锁"预算，预算约束形同虚设。
+**预算规则**（2026-11 修订，口径唯一；设置页「月投资预算」）：
+- `bought` = 该市场**本月买入成交额**（gross，不含手续费，按市场本位币计）。
+- **卖出默认不释放预算**（`budget.sellRefund=false`）：否则同月内可通过反复买卖无限"解锁"预算，预算约束形同虚设。
+- 用户可开启 **`budget.sellRefund=true`（卖出返还预算）**：`refund = min(本月卖出成交额, bought)`，`spent = bought − refund`（净买入，永不为负）。卖出只「退回」本月已经占用的额度，**最多退到 0**，因此 `remaining` 永远不会超过 `budget`；卖出上月买入的持仓若本月没有买入，则 `refund=0`。
 - `remaining = budget − spent`，**可以为负**（前端负责把进度条 clamp 到 0–100%）。
 - **`exhausted = remaining <= 0`**：因此 `budget = 0` 立即视为「本月不投」（想要"不限"请填一个很大的数），已超支的市场同样为 `true`。
 - `usedPct = budget > 0 ? spent / budget × 100 : 100`。
+- 响应里的 `refund` 是**实际冲抵额**（未开启或无可冲抵时为 0），界面用它说明 `spent` 为何下降。
 - `exhausted` 的市场，服务端在生成建议时**不再产出该市场的买入建议**（卖出建议不受限）。
 - `enforceBudget=false` 时仅关闭"拒绝买入建议"的门槛，数字口径不变。
 

@@ -238,6 +238,7 @@ test('repo: migrate 幂等且 settings 单行 seed 来自 @aia/shared 默认值'
     assert.equal(settings.budget.CN, 5000);
     assert.equal(settings.budget.HK, 5000);
     assert.equal(settings.budget.US, 1000);
+    assert.equal(settings.budget.sellRefund, false, '默认卖出不释放预算（老库补列也是 0）');
     assert.equal(settings.enforceBudget, true);
     assert.equal(settings.watchlistCandidateLimit, 5);
     assert.equal(settings.schedules.length, 0, '出厂不预置定时任务');
@@ -261,7 +262,7 @@ test('repo: settings 深合并 + JSON 列 data_sources 往返', () => {
         persona: 'value',
         llm: { model: 'deepseek-reasoner', apiKey: 'sk-secret-0001' },
         dataSources: { stockUS: { provider: 'tencent', enabled: false } },
-        budget: { US: 2000 },
+        budget: { US: 2000, sellRefund: true },
         schedules: [task({ id: 'sched_a', name: '盘前', mode: 'daily', dailyTime: '07:15' })],
       }),
     );
@@ -275,12 +276,14 @@ test('repo: settings 深合并 + JSON 列 data_sources 往返', () => {
     assert.equal(saved.dataSources.stockCN.provider, 'auto', '其他槽位不受影响');
     assert.equal(saved.budget.US, 2000);
     assert.equal(saved.budget.CN, 5000);
+    assert.equal(saved.budget.sellRefund, true, '卖出返还开关必须持久化');
     assert.equal(saved.schedules.length, 1);
     assert.equal(saved.schedules[0]!.mode, 'daily');
     assert.equal(saved.schedules[0]!.dailyTime, '07:15');
 
     const reloaded = repo.getSettings();
     assert.deepEqual(reloaded.dataSources, saved.dataSources);
+    assert.equal(reloaded.budget.sellRefund, true);
     assert.equal(reloaded.llm.apiKey, 'sk-secret-0001');
     assert.deepEqual(reloaded.schedules, saved.schedules, '定时任务数组必须原样往返');
 

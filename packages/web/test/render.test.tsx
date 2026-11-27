@@ -1660,6 +1660,38 @@ test('定时任务草稿：新增/删除/改时间都能生成 schedules 补丁�
   assert.equal(editedInput.schedules?.[0]!.runAdvice, false);
 });
 
+test('月投资预算：卖出返还开关进入草稿并随 budget 一起保存（只下发变化的字段）', () => {
+  const settings = settingsStub([]);
+  const base = toDraft({ ...settings, budget: { ...settings.budget, sellRefund: false } });
+
+  // 老库 / 精简 payload 没有 sellRefund：必须落到 false（保持「卖出不释放预算」）。
+  assert.equal(base.sellRefund, false);
+  assert.equal(toDraft(settingsStub([])).sellRefund, false, '缺省值必须是关闭');
+  assert.deepEqual(buildInput(base, base), {}, '没有改动时不能下发任何预算字段');
+
+  // 只开「卖出返还」：只下发 sellRefund，不能把三个市场的预算金额一起覆盖。
+  const enabled = buildInput({ ...base, sellRefund: true }, base);
+  assert.deepEqual(enabled.budget, { sellRefund: true });
+  assert.equal(enabled.enforceBudget, undefined, '卖出返还与严格预算必须互相独立');
+
+  // 同时改金额和开关：一次提交里都带上。
+  const both = buildInput({ ...base, budgetCN: '8000', sellRefund: true }, base);
+  assert.deepEqual(both.budget, { CN: 8000, sellRefund: true });
+
+  const page = readSource('pages', 'Settings.tsx');
+  assert.ok(/patch\(\{ sellRefund: checked \}\)/.test(page), '设置页必须挂上「卖出返还」开关并写回草稿');
+  assert.ok(/卖出返还预算/.test(page), '开关文案要写清是「卖出返还预算」');
+
+  const draft = readSource('pages', 'settingsDraft.ts');
+  assert.ok(/budget\.sellRefund = draft\.sellRefund/.test(draft), '保存时必须把开关放进 budget（与预算金额同一次提交）');
+
+  // 预算卡片确实把它和「严格执行预算」并列展示（都在月投资预算里）。
+  const budgetFrom = page.indexOf('月投资预算');
+  const budgetCard = page.slice(budgetFrom, page.indexOf('<OptionSettingsCard', budgetFrom));
+  assert.ok(budgetCard.includes('enforceBudget'), '严格预算开关应在月投资预算卡片内');
+  assert.ok(budgetCard.includes('sellRefund'), '卖出返还开关应在月投资预算卡片内');
+});
+
 test('定时任务草稿：非法值在提交前就被拦下（时间 / 间隔 / 空步骤 / 空名称）', () => {
   const draft = newScheduleDraft({ name: '测试' });
   assert.throws(() => toSchedulePayload({ ...draft, dailyTime: '25:99' }), /HH:mm/);
