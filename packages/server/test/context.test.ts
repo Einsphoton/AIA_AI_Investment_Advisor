@@ -459,3 +459,43 @@ test('D4: assistant.tool_calls 缺少结果时补 [已取消] 占位（resume �
   assert.equal(byId.get('call_a'), '{"price":1}', '已有结果必须原样保留');
   assert.match(byId.get('call_b') ?? '', /已取消/, '缺失的调用必须补占位');
 });
+
+test('流水线：精确复现超预算 36868 tokens，保留目标、最新思考、24 个配对和写入回执', () => {
+  const calls = Array.from({ length: 24 }, (_, i) => ({ id: `t${i}`, type: 'function' as const,
+    function: { name: i ? 'get_financials' : 'save_asset_analysis', arguments: JSON.stringify({ id: i }) } }));
+  const messages: LlmMessage[] = [
+    { role: 'system', content: SYSTEM }, { role: 'user', content: JSON.stringify({ 持仓: '财'.repeat(15000) }) },
+    { role: 'assistant', content: null, reasoning_content: '思考'.repeat(800), tool_calls: calls },
+    ...calls.map(({ id, function: fn }, i) => ({ role: 'tool' as const, tool_call_id: id, name: fn.name,
+      content: i ? JSON.stringify({ code: i, rows: '营收'.repeat(1200) }) : '{"assetId":"saved"}' })),
+  ];
+  const options = { budgetTokens: 48000, outputReserveTokens: 8192 };
+  const overflow = compactContext(messages, options).overflowTokens;
+  messages[1].content += '预'.repeat(36868 - overflow);
+  assert.equal(compactContext(messages, options).overflowTokens, 36868);
+  const snapshot = structuredClone(messages);
+  const result = compactContext(messages, { ...options, fitRecentTools: true });
+  assert.equal(result.overflowTokens, 0);
+  assert.ok(countMessagesTokens(result.messages) + options.outputReserveTokens <= options.budgetTokens);
+  assert.deepEqual(messages, snapshot);
+  assert.deepEqual(result.messages.slice(0, 4), snapshot.slice(0, 4));
+  assert.deepEqual(result.messages.slice(3).map(m => m.tool_call_id), calls.map(c => c.id));
+  for (const reply of result.messages.slice(4)) assert.match(JSON.parse(reply.content!).notice, /仅摘录/);
+  assert.deepEqual(compactContext(result.messages, { ...options, fitRecentTools: true }).messages, result.messages);
+});
+
+test('流水线：多轮推理轨迹过长可丢弃旧整组，不裁剪最新 reasoning_content 或用户任务', () => {
+  const messages: LlmMessage[] = [{ role: 'user', content: '目标' }];
+  for (let i = 0; i < 8; i++) {
+    messages.push({ role: 'assistant', content: null, reasoning_content: '思'.repeat(2500),
+      tool_calls: [{ id: `c${i}`, type: 'function', function: { name: 'get_quote', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: `c${i}`, content: '结果' });
+  }
+  const options = { budgetTokens: 6000, outputReserveTokens: 1000, fitRecentTools: true };
+  const r = compactContext(messages, options);
+  assert.equal(r.overflowTokens, 0);
+  assert.deepEqual(r.messages.slice(-2), messages.slice(-2));
+  assert.ok(r.messages.some(m => m.content === '目标'));
+  const huge = [{ role: 'user' as const, content: '指令'.repeat(4000) }];
+  assert.ok(compactContext(huge, options).overflowTokens > 0);
+});

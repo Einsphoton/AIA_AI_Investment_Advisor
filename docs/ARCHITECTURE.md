@@ -216,7 +216,7 @@ run(session, systemPrompt, userGoal)
 
 ### 4.3 六条流水线（对应 UI 按钮）
 
-1. **AI 资产分析**（`POST /api/assets/analyze`）：逐个持仓 → 并行抓取行情/K线/基本面/**财报三表（4 期）**/基金详情/分红/新闻 → LLM 深度分析（必含财报跨期趋势）→ 写回 `ai_summary` → 汇总成组合简报（Dashboard 第四板块）。
+1. **AI 资产分析**（`POST /api/assets/analyze`）：分批遍历持仓（每组最多预取 12 项，按剩余 token 预算继续拆批）→ 并行抓取行情/K线/基本面/**财报三表（4 期）**/基金详情/分红/新闻 → LLM 深度分析（必含财报跨期趋势）→ 写回 `ai_summary` → 汇总成组合简报（Dashboard 第四板块）。
 2. **AI 标的分析**（`POST /api/watchlist/analyze`）：按投资性格从信息源搜索候选 → 初筛（代码/流动性/匹配度）→ 深度分析 → `upsert_watch_item`（含优质评估、目标价、预期收益、逻辑）→ 同时刷新既有标的的估值与结论。
 3. **AI 经济危机预测**（`POST /api/crisis/analyze`，2026-10 新增）：**先确定性取数**——`services/crisis.ts` 用零 Key 宏观报表（PMI/CPI/PPI/GDP/货币供应/LPR）+ 三个市场代理指数日线 + 全球指数当日涨跌，算出 18 条信号的 `risk`、维度权重归一后的 0–100 风险分、四档阶段与 6 个月概率（口径见 `docs/API.md §14.1`）→ 把**冻结快照** + 用户真实持仓敞口 + 当月预算 + 投资性格 + 上一次评估交给 LLM（六段框架写危机预测正文、2–4 档情景合计 100%、传导路径、组合冲击与 3–12 条措施）→ `save_crisis_assessment` 落库，**分数/阶段/概率/`active` 由服务端覆盖**。快照失败不抛：降级为中性 50 分空快照并强制模型写明「数据缺失」，评估仍会落库（历史可见）。阶段排在打新与建议之前，建议阶段因此能读到本轮刚写入的风险档位。
 4. **AI 打新分析**（`POST /api/ipo/analyze`，2026-10 新增）：先 `refreshIpoOffers` 抓三地新股 → 对每只在招标的（默认 8 只）组装「发行要素 + 中签率/超购 + 一手入场费推算 + 用户登记 + 当月预算 + 宏观快照」简报 → LLM 按六段框架（发行与估值 / 招股书要点 / 基本面与财务 / 宏观与微观 / 国际与政商环境 / 打新策略与预算联动）分析 → `save_ipo_analysis` 写回结论（**必须含胜率、预期收益与一句话理由**；`verdict` 表达「本期该不该打」，预算不足但标的不差时判 `neutral` 并写明缺口）。**结论不写 `advice` 表**：建议确认会直接写资产，而「建议申购」是尚未成交的标的，语义不同（见 `docs/API.md §6/§12`）。
@@ -280,7 +280,7 @@ run(session, systemPrompt, userGoal)
 
 | 能力 | 实现位置 | 说明 |
 | --- | --- | --- |
-| **上下文治理** | `agent/context.ts` + `loop.ts` | token 估算（CJK≈1/字）、每轮推理前 `compactContext()`：保留最近 N 轮原样 → 压缩更早工具结果 → 必要时丢弃最老整组并插入 `[历史压缩]` 说明；**永不破坏 assistant↔tool 配对**；预算取自 `llm.contextTokens`（默认 48k） |
+| **上下文治理** | `agent/request-budget.ts` + `context.ts` + `loop.ts` | 预取与推理共用系统提示、工具和输出预算；优先压缩旧工具结果、整组移除过早历史；流水线仍超限时可缩短保护窗口、按剩余空间摘录最新工具结果；**永不破坏 assistant↔tool 配对**；预算取自 `llm.contextTokens`（默认 48k） |
 | **端到端取消** | `llm.ts`(`signal`) + `loop.ts` + `routes/{agent,chat}.ts` | SSE 断开/用户中断 → AbortController 透传到 `fetch`；立即停止后续推理与工具调用，**保留已产生的部分结论**（`status='error'`、`error='已取消'`、`summary=部分文本`）；已提交写入不回滚 |
 | **工具策略** | `agent/policy.ts` + `tools.ts` 的 `setToolInterceptor` | `toolPolicy.deny` 命中 → 结构化拒绝（`policy_denied`）；风险分级 `read/external/write` |
 | **写入审计** | `agent/policy.ts` + 表 `audit_log` | 每次工具调用落一行：run/session、工具、风险、outcome（executed/denied/deferred/failed）、实体、参数摘要；审计失败永不影响 run |

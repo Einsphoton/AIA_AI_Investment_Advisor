@@ -24,6 +24,8 @@ import { AGENT_MAX_TURNS, type AgentEvent } from '@aia/shared';
 
 import { createRepo } from '../src/db/repo.js';
 import { runAgent } from '../src/agent/loop.js';
+import { countMessagesTokens } from '../src/agent/context.js';
+import type { LlmMessage, LlmToolSchema } from '../src/agent/llm.js';
 import type { AgentDeps, LoggerLike } from '../src/types/agent.js';
 import type { Repo } from '../src/types/repo.js';
 
@@ -427,5 +429,73 @@ test('阶段预取独立计时：不占推理轮次，空范围也保留轨迹�
     const legacy = await runAgent(deps, { ...request, preparationStartedAt: undefined, target: 'assets:0' });
     assert.equal(legacy.steps.length, 0);
     assert.equal(fake.requests(), 1);
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+test('大批量工具返回经真实 Loop 压缩，普通推理和无工具收尾请求均不突破窗口', async () => {
+  const requests: Record<string, unknown>[] = [];
+  const fake = await startFakeLlm(({ body }, res) => {
+    requests.push(body);
+    if (requests.length % 2 === 0) return writeTextTurn(res, '分析结束');
+    const tool_calls = Array.from({ length: 16 }, (_, i) => ({ id: `large_${i}`, type: 'function',
+      function: { name: 'get_asset', arguments: JSON.stringify({ id: `a${i}` }) } }));
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { tool_calls }, finish_reason: 'tool_calls' }] }));
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    const now = new Date().toISOString();
+    for (let i = 0; i < 16; i++) repo.createAsset({ id: `a${i}`, name: `测试${i}`, code: String(600000 + i),
+      market: 'CN', type: 'stock', currency: 'CNY', source: 'manual', note: '持仓说明'.repeat(1300), price: 10,
+      priceAt: now, prevClose: 10, dayChangePct: 0, spark: [], createdAt: now });
+    for (const maxTurns of [2, 1]) {
+      const goal = JSON.stringify({ 数据: '甲'.repeat(15000) });
+      const run = await runAgent(deps, { kind: 'asset-analysis', goal, title: '大数据', maxTurns });
+      assert.equal(run.status, 'done', String(run.error));
+      const last = requests.at(-1)!;
+      assert.equal(Boolean(last.tools), maxTurns === 2);
+      const messages = last.messages as LlmMessage[];
+      assert.equal(messages[1].content, goal);
+      const replies = messages.filter(m => m.role === 'tool');
+      assert.equal(replies.length, 16);
+      assert.ok(replies.every(m => m.content?.includes('[已压缩]')));
+      assert.ok(repo.listRunMessages(run.id).filter(m => m.role === 'tool').every(m => m.content.length > 5000));
+    }
+    assert.equal(requests.length, 4);
+    for (const r of requests) {
+      assert.equal(r.max_tokens, 8192);
+      assert.ok(countMessagesTokens(r.messages as LlmMessage[], r.tools as LlmToolSchema[]) + Number(r.max_tokens) <= 48000);
+    }
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+test('分批写回：漏项仅提醒一次，续跑按回执补齐，不重复写已完成持仓或越批写入', async () => {
+  const prompts: LlmMessage[][] = [];
+  const fake = await startFakeLlm(({ requestNo, body }, res) => {
+    prompts.push(body.messages as LlmMessage[]);
+    if (requestNo !== 1 && requestNo !== 4) return writeTextTurn(res, '完成');
+    const ids = requestNo === 1 ? ['aa', 'other'] : ['aa', 'bb'];
+    const tool_calls = ids.map(id => ({ id: `${requestNo}-${id}`, type: 'function', function: {
+      name: 'save_asset_analysis', arguments: JSON.stringify({ assetId: id, summary: `分析-${requestNo}-${id}` }) } }));
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { tool_calls }, finish_reason: 'tool_calls' }] }));
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    const now = new Date().toISOString();
+    for (const [i, id] of ['aa', 'bb', 'other'].entries()) repo.createAsset({ id, name: id, code: String(600000 + i),
+      market: 'CN', type: 'stock', currency: 'CNY', source: 'manual', note: '', price: 10, priceAt: now, prevClose: 10,
+      dayChangePct: 0, spark: [], createdAt: now });
+    const goal = '分析\n' + JSON.stringify({ 批次: 1, 持仓明细: ['aa','bb'].map(id => ({ 标的信息: { id } })) });
+    const request = { kind: 'asset-analysis' as const, goal, target: 'assets:batch:1:2/5', title: '分批' };
+    const run = await runAgent(deps, request);
+    assert.equal(run.status, 'error'); assert.match(run.error!, /1 项持仓分析未写回/);
+    assert.match(prompts[2].at(-1)!.content!, /\["bb"\]/);
+    assert.equal(repo.getAsset('other')!.aiSummary, '');
+    const resumed = await runAgent(deps, { ...request, goal: '', resumeRunId: run.id });
+    assert.equal(resumed.status, 'done', String(resumed.error));
+    assert.equal(repo.getAsset('aa')!.aiSummary, '分析-1-aa');
+    assert.equal(repo.getAsset('bb')!.aiSummary, '分析-4-bb');
+    assert.equal(fake.requests(), 5);
   } finally { await fake.stop(); closeAndRemove(repo, dir); }
 });

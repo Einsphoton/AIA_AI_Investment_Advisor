@@ -121,10 +121,8 @@ run-started  → ( step | progress | text | metrics | tool-call | tool-result | 
 ## 4. 我的资产（/api/assets）
 
 > **Agent 治理（P0/P1）**：`Settings` 额外提供
-> - `llm.contextTokens`：上下文预算（token）。Agent 每轮推理前做三级**上下文压缩**：保留最近若干轮原样 →
->   更早的工具结果压到 ≤600 字 → 仍超预算则整组丢弃并插入 `[历史压缩]` 说明 → 最后对最大的消息**强制裁剪**。
->   若连系统提示本身都超过预算，服务端不会静默发送：会写一条 `error` 步骤并在日志中给出超出量
->   （此时应调大 `llm.contextTokens` 或减少持仓/标的数量）。压缩与强制裁剪都会写入 step。
+> - `llm.contextTokens`：上下文窗口（正整数，默认 48000）。输出上限为 `min(maxTokens, floor(contextTokens/4))`。每轮计入系统提示、工具定义与输出预留，优先压缩旧工具结果、整组移除更早历史。流水线仍超限时可精简最近的超长工具回复；不会截断用户任务。不可容纳时记录错误并停止发送。
+> - `POST /api/assets/analyze` 的同一 SSE 流可以有多个 `run-started` / `run-finished` 批次；整个请求以 `done` 或连接关闭为准。详见[大组合与上下文预算](AGENT-OPTIMIZATION.md#大组合与上下文预算)。
 > - `toolPolicy`（`deny` + `requireWriteApproval`）与 `mcpServers`，详见 §9.2 / §9.3。
 >
 > 所有 SSE 入口都支持**端到端取消**：客户端断开或主动中断时，服务端在**下一个轮次/工具边界**停止后续推理与

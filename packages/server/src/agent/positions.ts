@@ -55,6 +55,17 @@ export function computePosition(transactions: TxRow[]): PositionMath {
   };
 }
 
+/** Index the ledger once instead of scanning every transaction for every holding. */
+export function transactionsByAsset(transactions: TxRow[]): Map<string, TxRow[]> {
+  const byAsset = new Map<string, TxRow[]>();
+  for (const tx of transactions) {
+    const list = byAsset.get(tx.assetId) ?? [];
+    list.push(tx);
+    byAsset.set(tx.assetId, list);
+  }
+  return byAsset;
+}
+
 export interface CompactHolding {
   id: string;
   name: string;

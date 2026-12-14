@@ -20,7 +20,9 @@ import {
 import { AppError } from '../errors.js';
 import type { Repo } from '../types/repo.js';
 import { budgetLine, computeBudgetStatus } from '../agent/budget.js';
-import { compactHolding, round } from '../agent/positions.js';
+import { fitIndex, goalBudget } from '../agent/request-budget.js';
+import { estimateTokens } from '../agent/context.js';
+import { compactHolding, transactionsByAsset, round } from '../agent/positions.js';
 import {
   runAssetAnalysis,
   runIpoAnalysis,
@@ -138,9 +140,9 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
   }
   const budget = computeBudgetStatus(repo);
   const assets = repo.listAssets();
-  const transactions = repo.listTransactions();
+  const byAsset = transactionsByAsset(repo.listTransactions());
   const holdings = assets
-    .map((asset) => ({ ...compactHolding(asset, transactions.filter((tx) => tx.assetId === asset.id)), priceAt: asset.priceAt, aiSummaryAt: asset.aiSummaryAt }))
+    .map((asset) => ({ ...compactHolding(asset, byAsset.get(asset.id) ?? []), priceAt: asset.priceAt, aiSummaryAt: asset.aiSummaryAt }))
     .filter((holding) => !holding.closed)
     .map(h => ({ ...h, aiSummary: trimForPrompt(h.aiSummary, 200), note: trimForPrompt(h.note, 100) }));
 
@@ -207,7 +209,7 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
         ? { 申购股数: item.subscription.appliedShares, 中签股数: item.subscription.allottedShares, 状态: item.subscription.status }
         : null,
     }));
-  const goal = [
+  const instructions = [
     '仅管理当前性格的模拟股票/ETF组合。真实持仓与预算只供研究，不得挪用真实持仓卖出。持仓和现金以模拟账户为准。',
     `投资目标：${paper.objective}；期限：${paper.horizon}；风险等级：${persona.riskLevel}/5；候选质量门槛：${persona.qualityGate}。`,
     `模拟风控：单标的上限 ${paper.limits.singlePct}%，各市场总仓位上限 ${paper.limits.investedPct}%，近 60 期回撤达到 ${paper.limits.drawdownPct}% 或年化波动超过 ${paper.limits.volatilityPct}% 暂停加仓。挂买单占用仓位，挂卖单未成交不能先释放。`,
@@ -234,9 +236,18 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
     '6) 打新登记和真实账户预算只用于研究资金压力，不扣减独立模拟余额。无法核实时说明缺失。',
     '6.2) 【危机风险联动】建议必须与上面的危机风险档位一致：风险分高 / 阶段为衰退或危机时，降低新增买入金额与频次、提高现金与低波动资产（宽基 ETF / 高股息）比重、优先减持高波动 / 高估值 / 高相关持仓，并在 reason 里引用风险分或阶段；风险分低（扩张期）时不要因此放宽来源纪律与估值要求。这是**判断依据**，系统不会硬编码拦截买入 —— 取舍要写进每条建议的 reason。',
     `打新情况（无记录表示当前没有可打新标的或尚未分析）：${JSON.stringify(ipo)}`,
-    `持仓（含成本与盈亏）：${JSON.stringify(holdings)}`,
-    `自选标的：${JSON.stringify(watchlist)}`,
   ].join('\n');
+  // One decision, one cash reservation ledger. Never split the orders into
+  // independent runs that could allocate the same cash twice.
+  const room = goalBudget(repo, 'advice', ['advice']) - estimateTokens(instructions) - 100;
+  const holdingRoom = Math.max(room / 2, room - estimateTokens(JSON.stringify(watchlist)));
+  const portfolio = fitIndex(holdings, holdingRoom,
+    h => [h.market, h.type, h.code, h.shares, h.avgCost, h.price, h.unrealizedPnlPct],
+    'get_asset（字段：市场、品种、代码、份额、成本价、现价、浮盈亏%）');
+  const candidates = fitIndex(watchlist, room - estimateTokens(portfolio),
+    w => [w.market, w.type, w.code, w.price, w.qualityScore, w.priceAt],
+    'list_watchlist（字段：市场、品种、代码、价格、质量分、报价时间）');
+  const goal = `${instructions}\n持仓（含成本与盈亏）：${portfolio}\n自选标的：${candidates}`;
 
   const run = await agent.run({
     preparationStartedAt,
@@ -266,7 +277,7 @@ export async function runFullPipeline(context: PipelineContext, options: FullPip
       throw new PipelineFailureError(runs.filter(r => r.status === 'error'), plan);
     }
   };
-  if (plan.asset) collect(await runAssetAnalysis(context));
+  if (plan.asset) await runAssetAnalysis(context, collect);
   if (plan.watchlist) collect(await runWatchlistAnalysis(context));
   // 危机预测排在打新与建议之前：最新风险档位会影响「打新值不值得占资金」与建议的仓位安排，
   // 建议阶段必须读到本轮刚写入的评估（而不是上一轮的旧档位）。
@@ -323,12 +334,12 @@ export function portfolioSnapshot(repo: Repo): {
   byMarket: Record<string, number>;
 } {
   const assets = repo.listAssets();
-  const transactions = repo.listTransactions();
+  const byAsset = transactionsByAsset(repo.listTransactions());
   const byMarket: Record<string, number> = {};
   let marketValue = 0;
   let cost = 0;
   const holdings = assets
-    .map((asset) => compactHolding(asset, transactions.filter((tx) => tx.assetId === asset.id)))
+    .map((asset) => compactHolding(asset, byAsset.get(asset.id) ?? []))
     .filter((holding) => !holding.closed);
   for (const holding of holdings) {
     marketValue += holding.marketValue;

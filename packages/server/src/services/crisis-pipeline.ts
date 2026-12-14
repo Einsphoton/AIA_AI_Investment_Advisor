@@ -28,7 +28,9 @@ import {
 import type { CrisisAssessmentRow } from '../types/models.js';
 import type { Repo } from '../types/repo.js';
 import { budgetLine, computeBudgetStatus } from '../agent/budget.js';
-import { compactHolding, round } from '../agent/positions.js';
+import { estimateTokens } from '../agent/context.js';
+import { fitIndex, goalBudget } from '../agent/request-budget.js';
+import { compactHolding, transactionsByAsset, round } from '../agent/positions.js';
 import { safeSettings, trimForPrompt, type PipelineContext } from './analytics.js';
 import { computeCrisisSnapshot, emptyCrisisSnapshot } from './crisis.js';
 
@@ -85,9 +87,9 @@ function compactSnapshotForPrompt(snapshot: CrisisSnapshot): Record<string, unkn
  */
 export function compactExposure(repo: Repo): Record<string, unknown> {
   const assets = repo.listAssets();
-  const transactions = repo.listTransactions();
+  const byAsset = transactionsByAsset(repo.listTransactions());
   const holdings = assets
-    .map((asset) => compactHolding(asset, transactions.filter((tx) => tx.assetId === asset.id)))
+    .map((asset) => compactHolding(asset, byAsset.get(asset.id) ?? []))
     .filter((holding) => !holding.closed);
 
   const totalMarketValue = round(holdings.reduce((sum, holding) => sum + holding.marketValue, 0));
@@ -229,7 +231,7 @@ export async function runCrisisAnalysis(context: PipelineContext): Promise<Agent
   const previous = previousAssessmentSummary(repo, snapshot);
 
   // 3) goal：数据在下面，方法与约束在系统提示词的 crisis-analysis 指令里。
-  const goal = [
+  const buildGoal = (portfolio: Record<string, unknown>) => [
     '请完成一次「经济危机预测 + 应对措施」评估，并按系统提示词里的六段框架写 prediction，最后调用 save_crisis_assessment 写回。',
     prefetchNote,
     snapshot.score < 35
@@ -250,7 +252,7 @@ export async function runCrisisAnalysis(context: PipelineContext): Promise<Agent
     JSON.stringify(compactSnapshotForPrompt(snapshot)),
     '',
     '【用户持仓敞口（真实数据，引用时用这些数字）】',
-    JSON.stringify(exposure),
+    JSON.stringify(portfolio),
     '',
     `【本月预算】${budgetLines.length > 0 ? budgetLines.join('；') : '未配置预算（视为无明确额度，不要编造可用现金）'}`,
     '',
@@ -260,6 +262,15 @@ export async function runCrisisAnalysis(context: PipelineContext): Promise<Agent
     previous ? JSON.stringify(previous) : '尚未进行危机评估（本次为首次）。',
   ].join('\n');
 
+  let goal = buildGoal(exposure);
+  const limit = goalBudget(repo, 'crisis-analysis', ['crisis']);
+  if (estimateTokens(goal) > limit && Array.isArray(exposure.明细)) {
+    const { 明细, ...totals } = exposure;
+    const room = limit - estimateTokens(buildGoal(totals)) - 24;
+    const detail = fitIndex(明细, room, h => [h.market, h.type, h.代码, h.市值, h.未实现盈亏率],
+      'get_asset（字段：市场、品种、代码、市值、浮盈亏%）');
+    goal = buildGoal({ ...totals, 明细: JSON.parse(detail) });
+  }
   const run = await agent.run({
     preparationStartedAt,
     kind: 'crisis-analysis',

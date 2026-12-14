@@ -32,14 +32,15 @@ import {
 } from '@aia/shared';
 import type { AgentRuntime, EventSink, LoggerLike } from '../types/agent.js';
 import type { Repo } from '../types/repo.js';
-import type { AssetRow, TxRow } from '../types/models.js';
+import type { AssetRow } from '../types/models.js';
 import * as ds from '../datasources/registry.js';
 import { compactFinancials } from '../datasources/financials.js';
 import { mapLimit } from '../datasources/http.js';
 import { fundInfo } from '../datasources/fund.js';
 import { budgetLine, computeBudgetStatus } from '../agent/budget.js';
+import { fitIndex, goalBudget } from '../agent/request-budget.js';
 import { estimateTokens } from '../agent/context.js';
-import { compactHolding, computePosition, hasOpenPosition, round, sparkFrom, type CompactHolding } from '../agent/positions.js';
+import { compactHolding, transactionsByAsset, computePosition, hasOpenPosition, round, sparkFrom, type CompactHolding } from '../agent/positions.js';
 import { executeTool, type AllowWrite } from '../agent/tools.js';
 import { readBriefing } from './briefing.js';
 import { listIpoPayload, refreshIpoOffers } from './ipo.js';
@@ -52,7 +53,7 @@ export interface PipelineContext {
   sink?: EventSink;
 }
 
-const MAX_ASSETS = 12;
+const ASSET_PREFETCH_WINDOW = 12;
 /** 单次打新分析最多处理多少只（控制提示词体积与轮次）。 */
 const MAX_IPO_OFFERS = 8;
 /** 单次期权卖权分析最多抓几条期权链（港股报告 6.7MB/标的，4 条已够覆盖主要担保来源）。 */
@@ -62,22 +63,6 @@ const MAX_OPTION_CANDIDATES = 3;
 const MAX_WATCH_REFRESH = 20;
 /** 资产分析预取的财报期数（新 → 旧）：4 期足够看趋势，同时控制提示词 token。 */
 const FINANCIAL_PERIODS = 4;
-/**
- * Hard ceiling for the pre-fetched payload handed to the model as one user
- * message, measured in **estimated tokens** (the same estimator the context
- * budget uses — a character cap would be misleading, since CJK costs ≈1 token per
- * character while JSON numbers cost ≈1/4).
- *
- * The payload is the *first* user message and is exempt from compaction by design
- * (see `agent/context.ts`): if it alone exceeds `llm.contextTokens` minus the
- * output reserve, every subsequent request is over budget and no compaction can
- * help — the model then sees a prompt it cannot fit and the run degrades. With 12
- * holdings × (K线 + 三表 + 分红 + 资讯) the payload used to reach ≈120k tokens
- * against a 48k window. 24k leaves room for the system prompt (~2.3k), the tool
- * schemas (~2.2k) and the tool results the model still needs.
- */
-const MAX_GOAL_PAYLOAD_TOKENS = 24_000;
-
 export interface SafeSettings {
   persona: Persona;
   reportStyle: ReportStyle;
@@ -234,92 +219,53 @@ export async function collectMacro(): Promise<Record<string, unknown>> {
   };
 }
 
-/**
- * 通用预算器：payload 里的列表超预算时从**尾部**丢弃（并告诉模型丢了几个），
- * 口径与 `fitGoalPayload` 完全一致（见下方注释：24k 估算 token 的由来）。
- */
-function fitPayload<T extends Record<string, unknown>>(
-  payload: T,
-  listKey: keyof T & string,
-  countKey?: keyof T & string,
-): { json: string; dropped: number } {
-  const list = payload[listKey] as unknown as unknown[];
-  let kept = list;
-  const build = (): string =>
-    JSON.stringify({ ...payload, [listKey]: kept, ...(countKey === undefined ? {} : { [countKey]: kept.length }) });
-  let json = build();
-  let dropped = 0;
-  while (estimateTokens(json) > MAX_GOAL_PAYLOAD_TOKENS && kept.length > 1) {
-    kept = kept.slice(0, kept.length - 1);
-    dropped += 1;
-    json = build();
+type AssetBrief = { 标的信息: CompactHolding; 市场数据: Record<string, unknown>; 数据缺失: string[] };
+
+/** A single oversized provider response must not starve the rest of the portfolio.
+ * Keep whole fields, prioritising statements and quotes; missing sections are retrievable. */
+function fitSingleAsset(row: AssetBrief, budget: number): AssetBrief {
+  if (estimateTokens(JSON.stringify(row)) <= budget) return row;
+  const h = row.标的信息;
+  const small: AssetBrief = {
+    标的信息: { ...h, name: h.name.slice(0, 80), aiSummary: '', note: '' },
+    市场数据: {}, 数据缺失: ['本项预取过大，省略旧结论、备注和部分数据；未展示字段需按需补查，不得推断。'],
+  };
+  for (const key of ['financials', 'quote', 'fundamentals', 'fundInfo', 'series', 'dividends', 'news']) {
+    if (!(key in row.市场数据)) continue;
+    small.市场数据[key] = row.市场数据[key];
+    if (estimateTokens(JSON.stringify(small)) > budget) delete small.市场数据[key];
   }
-  return { json, dropped };
+  for (const warning of row.数据缺失) {
+    small.数据缺失.push(warning.slice(0, 160));
+    if (estimateTokens(JSON.stringify(small)) > budget) { small.数据缺失.pop(); break; }
+  }
+  return small;
 }
 
-/** Serializes the pre-fetched payload, dropping trailing holdings if it is too big. */
-function fitGoalPayload(payload: {
-  持仓数量: number;
-  投资性格: Record<string, unknown>;
-  预算: unknown;
-  宏观: unknown;
-  持仓明细: Array<{ 标的信息: unknown; 市场数据: Record<string, unknown>; 数据缺失: string[] }>;
-}): { json: string; droppedHoldings: number } {
-  // Drop from the tail (the model is told, so nothing is silently lost). Each
-  // single holding is independently bounded by `collectInstrumentData`
-  // (20 K-line points / 3 news / 10 fund holdings / 4 statement periods), so the
-  // loop always terminates with a payload that fits.
-  const { json, dropped } = fitPayload(payload as unknown as Record<string, unknown>, '持仓明细', '持仓数量');
-  return { json, droppedHoldings: dropped };
-}
-
-/** Runs the 资产分析 pipeline (writes `assets.ai_summary` + dashboard briefing). */
-export async function runAssetAnalysis(context: PipelineContext): Promise<AgentRun> {
-  const preparationStartedAt = Date.now();
+/** Only the final successful batch may publish a whole-portfolio briefing. */
+export async function runAssetAnalysis(context: PipelineContext, onBatch?: (run: AgentRun) => void,
+  sources = { collectInstrumentData, collectMacro }): Promise<AgentRun> {
+  let preparationStartedAt = Date.now();
   const { repo, agent, logger, sink } = context;
   const assets = repo.listAssets();
-  const transactions = repo.listTransactions();
-  const byAsset = new Map<string, TxRow[]>();
-  for (const tx of transactions) {
-    const list = byAsset.get(tx.assetId) ?? [];
-    list.push(tx);
-    byAsset.set(tx.assetId, list);
-  }
-
+  const byAsset = transactionsByAsset(repo.listTransactions());
   const holdings = assets.map((asset) => compactHolding(asset, byAsset.get(asset.id) ?? []));
   const open = holdings.filter((holding) => !holding.closed);
   const pool = open.length > 0 ? open : holdings;
-  const selected = pool.slice(0, MAX_ASSETS);
-  const truncated = pool.length > selected.length;
-
-  logger.info(`asset analysis: ${selected.length} 个持仓，并行抓取数据`);
-  // Macro starts in parallel with the per-holding pulls, but is only fetched when
-  // there is something to analyse: an empty portfolio must not make the pipeline
-  // depend on the macro upstream being reachable (that also kept this path
-  // network-free for the hermetic pipeline tests).
-  const macroPromise = selected.length > 0
-    ? collectMacro().catch(() => ({ items: [], indices: [], warnings: ['宏观数据不可用'] }))
-    : null;
-  const briefs = await mapLimit(selected, 3, async (holding) => {
-    const asset = assets.find((row) => row.id === holding.id)!;
-    try {
-      const collected = await collectInstrumentData(asset);
-      return { holding, data: collected.data, warnings: collected.warnings };
-    } catch (error) {
-      return {
-        holding,
-        data: {} as Record<string, unknown>,
-        warnings: [`数据抓取失败：${error instanceof Error ? error.message : String(error)}`],
-      };
-    }
-  });
-  const macro = macroPromise ? await macroPromise : { items: [], indices: [], warnings: [] as string[] };
-
   const settings = safeSettings(repo);
   const persona = PERSONA_MAP[settings.persona];
   const budget = safeBudget(repo);
-  const payload = {
-    持仓数量: selected.length,
+  const limit = goalBudget(repo, 'asset-analysis', ['asset', 'briefing']);
+  const byId = new Map(assets.map(row => [row.id, row]));
+  const overview = MARKETS.map(market => {
+    const rows = pool.filter(h => h.market === market);
+    return { market, 数量: rows.length, 市值: round(rows.reduce((sum, h) => sum + h.marketValue, 0)),
+      主要仓位: rows.sort((a, b) => b.marketValue - a.marketValue).slice(0, 5).map(h => [h.code, h.marketValue]) };
+  });
+  logger.info(`asset analysis: ${pool.length} 项，单批目标预算 ${limit} tokens`);
+  const macroPromise = pool.length ? sources.collectMacro().catch(() => ({ warnings: ['宏观数据不可用'] })) : null;
+  const common = {
+    全组合概览: overview,
     投资性格: {
       id: persona.id,
       label: persona.label,
@@ -336,24 +282,12 @@ export async function runAssetAnalysis(context: PipelineContext): Promise<AgentR
       剩余: market.remaining,
       已用尽: market.exhausted,
     })),
-    宏观: macro,
-    持仓明细: briefs.map((brief) => ({
-      标的信息: brief.holding,
-      市场数据: brief.data,
-      数据缺失: brief.warnings,
-    })),
   };
-  const { json: payloadJson, droppedHoldings } = fitGoalPayload(payload);
-
-  const goal = [
-    '请对以下持仓逐项完成深度分析，并生成组合简报。',
-    truncated ? `注意：持仓数量超过单次上限，本次仅提供前 ${MAX_ASSETS} 项。` : '',
-    droppedHoldings > 0
-      ? `注意：为控制上下文体积，已再省略最后 ${droppedHoldings} 项持仓的数据；如需分析请缩小持仓范围后另行发起分析。`
-      : '',
+  const instructions = [
+    '请仅分析本批持仓明细，每项都要覆盖。全组合概览不是本批写入清单。',
     '要求：',
     '1) 对每一项调用 save_asset_analysis 写回 ai_summary（Markdown，200-400 字）：趋势与量价、估值水平（引用 PE/PB/ROE 等具体数值）、**财报分析（营收与归母净利同比、毛利率/ROE 的跨期变化、经营现金流与净利润是否匹配、资产负债率与商誉/应收排雷，必须引用 financials 里的多期数字）**、基金质量（场外基金看净值/阶段收益/持仓）、消息面与风险。',
-    '2) 全部写回后调用 save_dashboard_briefing 写组合简报（200-500 字）：组合结构、行业集中度、风险敞口、需要关注的事件与 2-4 条可执行动作。',
+    '2) 仅最后一批获 briefing 授权时，结合前批摘要与全组合概览调用 save_dashboard_briefing 写组合简报；其他批次仅总结本批风险和结论。',
     '3) 两份文本都按 Markdown 结构书写：`## 小标题` 分段、关键数字加粗、可对比的数据用表格；需要突出关键指标或数值分布时使用 metrics / chart 代码块（语法见系统提示的输出格式章节）。',
     '4) **不要重复调工具抓已经给你的数据**：「市场数据」就是行情/K线/估值/财报/基金/分红/资讯工具的**真实返回结果**，「宏观」也已抓取，直接引用即可。只有下列情况才调用工具：(a) 需要更长财报期数（get_financials periods 最多 8）；(b) 需要补充分红、资讯或联网核对（get_news / web_search）；(c) 某个字段确实缺失且换个来源能补上。反复调用同一个已失败的只读工具会浪费轮次与 Token。',
     '5) 数据缺失（见「数据缺失」字段）必须在结论中明说，不得用 0 或编造数值填充；每个缺失项只需说明一次，不要为了「补上」而反复重试同一个数据源。',
@@ -361,20 +295,67 @@ export async function runAssetAnalysis(context: PipelineContext): Promise<AgentR
     '7) 财报趋势图：financials 里某标的的报表有 ≥3 期时，ai_summary 必须附一张 ```chart 趋势图（营业总收入 / 归母净利润 / 经营活动现金流量净额，categories 用报告期），json 合法且 categories 与各 series.data 等长；期数不足 3 期则不画。',
     '8) 轮次纪律：本运行轮次有限，请**先写回已完成的分析**再继续下一项，不要在结论写回前做无穷尽的补充检索。',
     '以下是已抓取好的市场数据 JSON：',
-    payloadJson,
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  const run = await agent.run({
-    preparationStartedAt,
-    kind: 'asset-analysis',
-    title: 'AI 资产分析',
-    goal,
-    target: `assets:${selected.length}`,
-    sink,
-    allowWrites: ['asset', 'briefing'],
-  });
+  ].join('\n');
+  let firstError: AgentRun | undefined;
+  let last: AgentRun | undefined;
+  let processed = 0, batch = 0;
+  const prior: string[] = [];
+  const priorLimit = Math.min(1400, Math.floor(limit * 0.08));
+  // Bounded prefetch windows also bound memory and time to first inference. The
+  // token packer can split a window further, but never discards its tail.
+  for (let base = 0; base < Math.max(1, pool.length); base += ASSET_PREFETCH_WINDOW) {
+    const rows = await mapLimit(pool.slice(base, base + ASSET_PREFETCH_WINDOW), 3, async (h): Promise<AssetBrief> => {
+      const holding = { ...h, aiSummary: trimForPrompt(h.aiSummary, 180), note: trimForPrompt(h.note, 120) };
+      try {
+        const { data, warnings } = await sources.collectInstrumentData(byId.get(h.id)!);
+        return { 标的信息: holding, 市场数据: data, 数据缺失: warnings };
+      } catch (error) {
+        return { 标的信息: holding, 市场数据: {}, 数据缺失: [`数据抓取失败：${String(error).slice(0, 200)}`] };
+      }
+    });
+    const macro = await macroPromise;
+    const shared = { ...common, 宏观: estimateTokens(JSON.stringify(macro)) > limit * 0.12
+      ? { warnings: ['宏观预取过大，请按需调用 get_macro'] } : macro };
+    do {
+      const prefix = { ...shared, 批次: ++batch, 组合总数: pool.length, 已处理数量: processed };
+      const room = limit - estimateTokens(instructions) - estimateTokens(JSON.stringify(prefix)) - priorLimit - 120;
+      const items: AssetBrief[] = [];
+      let used = 0;
+      while (rows.length) {
+        const next = fitSingleAsset(rows[0], room);
+        const size = estimateTokens(JSON.stringify(next)) + 1;
+        if (items.length && used + size > room) break;
+        items.push(next);
+        rows.shift();
+        used += size;
+      }
+      const end = processed + items.length;
+      const publish = end === pool.length && !firstError;
+      const goal = instructions + '\n' + JSON.stringify({ ...prefix, 持仓数量: items.length,
+        ...(publish && prior.length ? { 前批摘要: prior } : {}), 持仓明细: items });
+      if (repo.getSettings().persona !== settings.persona) throw new Error('分析期间投资性格已变更，请重新分析');
+      last = await agent.run({ preparationStartedAt, kind: 'asset-analysis', goal, sink,
+        title: batch === 1 && publish ? 'AI 资产分析' : `AI 资产分析 · 第 ${batch} 批（${processed + 1}–${end}/${pool.length}）`,
+        target: publish ? `assets:${items.length}` : `assets:batch:${batch}:${end}/${pool.length}`,
+        allowWrites: publish ? ['asset', 'briefing'] : ['asset'],
+      });
+      onBatch?.(last);
+      if (last.status === 'error') {
+        firstError ??= last;
+        if (/^(已取消|未配置 API Key)|HTTP (401|402|403|404)\b/.test(last.error ?? '')) return last;
+      }
+      processed = end;
+      prior.push(`第${batch}批：${last.summary.slice(0, 220)}`);
+      while (prior.length && estimateTokens(JSON.stringify(prior)) > priorLimit) prior.shift();
+      preparationStartedAt = Date.now();
+    } while (rows.length);
+  }
+  if (firstError && batch > 1) {
+    // A later successful batch must not turn the standalone SSE stream green.
+    if (!onBatch && last !== firstError) sink?.({ type: 'error', message: `${firstError.title}：${firstError.error}` });
+    return firstError;
+  }
+  const run = last!;
 
   // Defensive: if the model forgot the briefing, persist the run summary instead
   // — but ONLY through the tool layer (D1): a direct `writeBriefing` here bypassed
@@ -456,7 +437,7 @@ export async function refreshWatchlistPrices(context: PipelineContext): Promise<
 export function trimForPrompt(text: string, maxChars: number): string {
   const clean = text.trim();
   if (clean.length <= maxChars) return clean;
-  return `${clean.slice(0, maxChars)}…（已截断，原文 ${clean.length} 字，如需全文请调用 list_watchlist）`;
+  return `${clean.slice(0, maxChars)}…（已精简，原文 ${clean.length} 字）`;
 }
 
 /** Runs the 标的分析 pipeline (search → screen → deep-dive → upsert → 淘汰复核). */
@@ -501,7 +482,7 @@ export async function runWatchlistAnalysis(context: PipelineContext): Promise<Ag
     ...INSTRUMENT_TYPES.filter((t) => byType[t] === 0).map((t) => INSTRUMENT_TYPE_LABELS[t]),
   ];
 
-  const goal = [
+  const instructions = [
     '请按用户投资性格挖掘新的候选标的，复核既有标的，并淘汰不再适合继续跟踪的标的。',
     `候选数量上限：${settings.watchlistCandidateLimit} 个（本次允许新增）。质量分门槛：${persona.qualityGate}。`,
     // 市场/类型多样性：预算覆盖 CN/HK/US 三个市场，行情与财报数据源对三者都可用，
@@ -524,10 +505,13 @@ export async function runWatchlistAnalysis(context: PipelineContext): Promise<Ag
     '8) 淘汰复核（P3）：逐个判断既有标的是否还值得继续跟踪。如果已经不适合（逻辑被证伪、基本面恶化、估值/趋势走坏、流动性或性价比明显落后），调用 retire_watch_item 写明原因；',
     `   已被标记 retired 的，如果仍然不适合，请再次调用 retire_watch_item 以累计次数（连续 ${settings.watchlistRetireDeleteRuns} 次后系统才会真正移除；0 表示只标记不删除）；如果重新变好，用 upsert_watch_item 更新即可自动复活。`,
     '   注意：有持仓的标的不得退役（retire_watch_item 会直接拒绝）——用户可能持续加仓，仓位处置请用 create_advice(action="sell")。',
-    `既有标的（价格已刷新：成功 ${refresh.updated}、失败 ${refresh.failed}；status=active 在池 / retired 已退役）：`,
-    JSON.stringify(existing),
     '分析要求：所有数字必须来自工具返回；数据缺失要写明（财报 unavailable 的 reason 必须原样交代）；给出目标价与预期收益时必须说明依据与风险；退役结论必须引用具体数据（含最新一期财报的可核对数字），不要凭感觉。',
+    `既有标的（价格已刷新：成功 ${refresh.updated}、失败 ${refresh.failed}；status=active 在池 / retired 已退役）：`,
   ].join('\n');
+  const room = goalBudget(repo, 'watchlist-analysis', ['watchlist']) - estimateTokens(instructions) - 8;
+  const goal = instructions + '\n' + fitIndex(existing, room,
+    w => [w.market, w.type, w.code, w.price, w.qualityScore, w.status, w.retireStreak],
+    'list_watchlist（字段：市场、品种、代码、价格、质量分、状态、退役次数）');
 
   const run = await agent.run({
     preparationStartedAt,
@@ -859,13 +843,13 @@ export async function runOptionAdvice(context: PipelineContext): Promise<AgentRu
   const preparationStartedAt = Date.now();
   const { repo, agent, logger, sink } = context;
   const settings = safeSettings(repo);
-  const transactions = repo.listTransactions();
+  const byAsset = transactionsByAsset(repo.listTransactions());
 
   // 1) 可用于担保的标的：港股/美股的股票与 ETF 持仓（卖 Call 要股数，卖 Put 要现金）。
   const candidates = repo
     .listAssets()
     .filter((asset) => (asset.market === 'HK' || asset.market === 'US') && (asset.type === 'stock' || asset.type === 'etf'))
-    .map((asset) => ({ asset, holding: compactHolding(asset, transactions.filter((tx) => tx.assetId === asset.id)) }))
+    .map((asset) => ({ asset, holding: compactHolding(asset, byAsset.get(asset.id) ?? []) }))
     .filter((entry) => !entry.holding.closed && entry.holding.shares > 0)
     .sort((a, b) => b.holding.marketValue - a.holding.marketValue)
     .slice(0, MAX_OPTION_UNDERLYINGS);
@@ -977,20 +961,23 @@ export async function runOptionAdvice(context: PipelineContext): Promise<AgentRu
     dataWarnings.push(...entry.warnings);
   }
 
-  const { json, dropped } = fitPayload({ 标的数量: briefs.length, 数据警告: dataWarnings.slice(0, 10), 标的明细: briefs }, '标的明细', '标的数量');
-  if (dropped > 0) {
-    dataWarnings.push(`提示词预算不足，已省略 ${dropped} 个标的的预取数据（请用 list_option_chain 现取）。`);
-  }
-
-  const goal = optionAdviceGoal({
+  const limit = goalBudget(repo, 'option-advice', ['advice']);
+  const macroJson = JSON.stringify(macro);
+  const config = {
     personaLabel: PERSONA_MAP[settings.persona].label,
     personaGuidance: PERSONA_MAP[settings.persona].guidance,
     cash,
     coveredCount: candidates.length,
     putCount: scope.putUnderlyings.length,
-    payloadJson: json,
-    macroJson: JSON.stringify(macro),
+    macroJson: estimateTokens(macroJson) < limit * 0.15 ? macroJson : '宏观数据过长，按需调用 get_macro',
+  };
+  const room = limit - estimateTokens(optionAdviceGoal({ ...config, payloadJson: '' }));
+  const payload = JSON.stringify({ 标的数量: briefs.length, 数据警告: dataWarnings.slice(0, 10), 标的明细: briefs });
+  const payloadJson = estimateTokens(payload) <= room ? payload : JSON.stringify({
+    标的数量: briefs.length, 数据警告: ['已精简预取，逐项用 list_option_chain 核对合约和数据缺口'],
+    标的明细: briefs.map(b => ({ code: b.code, market: b.market, 我的持股: b.我的持股, 策略范围: b.策略范围 })),
   });
+  const goal = optionAdviceGoal({ ...config, payloadJson });
 
   const run = await agent.run({
     preparationStartedAt,

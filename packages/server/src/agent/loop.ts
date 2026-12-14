@@ -38,7 +38,6 @@ import {
   AGENT_TOOL_CONCURRENCY,
   AGENT_MAX_TURNS,
   AGENT_MIN_RECENT_TURNS,
-  AGENT_OUTPUT_RESERVE_TOKENS,
   AGENT_RESUME_TURNS,
   DEFAULT_LLM,
   DEFAULT_PERSONA,
@@ -54,8 +53,8 @@ import { createLlmClient, LlmError, NOT_CONFIGURED_MESSAGE, type LlmClient, type
 import { commitOrders, readBook } from '../services/paper.js';
 import { compactContext } from './context.js';
 import { clearToolEvidence } from './evidence.js';
-import { buildSystemPrompt, personaSummary } from './prompts.js';
-import { executeTool, llmToolSchemas, riskOfTool, type AllowWrite, type ToolContext } from './tools.js';
+import { outputBudget, requestFrame } from './request-budget.js';
+import { executeTool, riskOfTool, type AllowWrite, type ToolContext } from './tools.js';
 import { randomUUID } from 'node:crypto';
 
 const DEFAULT_WRITES: Record<string, AllowWrite[]> = {
@@ -205,6 +204,8 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
   // 机械接地校验的证据累积器：每个 run 一份，开始时清空（runId 唯一，防御性重置）。
   clearToolEvidence(runId);
   const allowWrites = new Set<AllowWrite>(request.allowWrites ?? DEFAULT_WRITES[request.kind] ?? []);
+  // The resume endpoint reconstructs permissions from the kind, not the original request.
+  if (request.kind === 'asset-analysis' && request.target?.startsWith('assets:batch:')) allowWrites.delete('briefing');
   const batchId =
     request.target && request.target.startsWith('batch:') ? request.target.slice('batch:'.length) : `batch-${runId}`;
   /** P1-3: set when this run continues an earlier trajectory. */
@@ -327,14 +328,10 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
     }
   }
   const initialOrders = context.paper?.orders.length ?? 0;
-  const systemPrompt = buildSystemPrompt({
-    persona: settings.persona,
-    reportStyle: settings.reportStyle,
-    kind: request.kind,
-    extra: `【模拟优先:${settings.persona}】create_advice 仅暂存模拟股票/ETF订单，create_option_advice 仅计算研究方案。不得宣称成交或提供未经验证的实盘指令。\n【运行上下文】投资性格：${personaSummary(settings.persona)}。本次运行授权写入：${
-      allowWrites.size > 0 ? [...allowWrites].join('、') : '无（仅只读）'
-    }。`,
-  });
+  const { systemPrompt, tools: allTools } = requestFrame(request.kind, settings, [...allowWrites]);
+  const reserve = outputBudget(llmConfig.contextTokens, llmConfig.maxTokens);
+  const compactOptions = { budgetTokens: llmConfig.contextTokens, minRecentTurns: AGENT_MIN_RECENT_TURNS,
+    outputReserveTokens: reserve, fitRecentTools: request.kind !== 'chat' };
 
   const messages: LlmMessage[] = [];
   /** P1-3: monotonically increasing index of the persisted trajectory. */
@@ -424,7 +421,8 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
     if (restored[0]?.role !== 'system') push({ role: 'system', content: systemPrompt });
     for (const message of restored) push(message);
     if (request.kind === 'advice' && context.paper) {
-      push({ role: 'user', content: `上轮未成功提交的模拟草稿已丢弃。请按当前模拟账户重新检查，已挂单不要重复：${JSON.stringify(context.paper.orders.filter(o => o.status === 'pending'))}` });
+      const pending = context.paper.orders.filter(o => o.status === 'pending').map(o => [o.market, o.code, o.action, o.shares, o.limit]);
+      push({ role: 'user', content: `上轮未成功提交的模拟草稿已丢弃。请按当前模拟账户重新检查，已挂单不要重复：${JSON.stringify(pending)}` });
     }
     appendGoal();
   } else if (request.kind === 'chat' && request.messages?.length) {
@@ -436,16 +434,41 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
     push({ role: 'user', content: request.goal });
   }
 
+  // Rebuild the checklist from the immutable batch payload and original receipts
+  // before compaction. A resume must not ask to write the same analysis twice.
+  const pendingAssets = new Set<string>();
+  let assetBatch = false;
+  if (request.kind === 'asset-analysis' && request.target?.startsWith('assets:')) {
+    const goal = messages.find(m => m.role === 'user')?.content ?? '';
+    const calls = new Map<string, string>();
+    try {
+      const batch = JSON.parse(goal.slice(goal.lastIndexOf('\n') + 1));
+      if (batch.批次 && Array.isArray(batch.持仓明细)) {
+        for (const row of batch.持仓明细) if (row.标的信息?.id) pendingAssets.add(row.标的信息.id);
+        assetBatch = pendingAssets.size > 0;
+      }
+    } catch { /* Legacy goals did not have a structured batch. */ }
+    for (const message of messages) {
+      for (const call of message.tool_calls ?? []) {
+        if (call.function.name !== 'save_asset_analysis') continue;
+        try { calls.set(call.id, JSON.parse(call.function.arguments).assetId); } catch { /* no receipt */ }
+      }
+      if (message.role !== 'tool' || message.name !== 'save_asset_analysis') continue;
+      const id = calls.get(message.tool_call_id ?? '');
+      if (!id) continue;
+      try {
+        const receipt = JSON.parse(message.content ?? '');
+        if (receipt.assetId === id || receipt.error === 'pending_approval') pendingAssets.delete(id);
+      } catch { /* Interrupted writes cannot be assumed successful. */ }
+    }
+  }
+  let reminded = false;
+
   // P1-4: a resumed run continues an unfinished job, so it gets the same budget
   // as a fresh run. The old 8-turn top-up (`AGENT_RESUME_EXTRA_TURNS`) could not
   // finish a pipeline stage and made every auto-retry fail the same way.
   const defaultTurns = request.kind === 'advice' ? 10 : resumeRunId ? AGENT_RESUME_TURNS : AGENT_MAX_TURNS;
   const maxTurns = Math.max(1, Math.min(request.maxTurns ?? defaultTurns, AGENT_MAX_TURNS));
-  const allTools = llmToolSchemas(request.kind, [...allowWrites]).filter(tool => {
-    if (request.kind !== 'advice') return true;
-    // The goal already includes portfolio context, IPO and crisis summaries.
-    return !/^(list_option_chain|screen_option_candidates|list_ipo_offers|get_ipo_offer|get_ipo_prospectus|get_crisis_indicators)$/.test(tool.function.name);
-  });
   let failedOrders = 0;
   let deferredOrders = 0;
   const deferredCalls = new Set<string>();
@@ -502,12 +525,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
       const activeTools: LlmToolSchema[] = allTools;
 
       // P0-1: deterministic compaction right before the request goes out.
-      const compacted = compactContext(messages, {
-        budgetTokens: llmConfig.contextTokens,
-        tools: activeTools.length > 0 ? activeTools : undefined,
-        minRecentTurns: AGENT_MIN_RECENT_TURNS,
-        outputReserveTokens: AGENT_OUTPUT_RESERVE_TOKENS,
-      });
+      const compacted = compactContext(messages, { ...compactOptions, tools: activeTools });
       if (compacted.compacted) {
         compactionCount += 1;
         messages.length = 0;
@@ -522,7 +540,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
         finishStep(
           compactStep,
           'done',
-          `保留 ${messages.length} 条消息（预算 ${llmConfig.contextTokens} tokens，预留输出 ${AGENT_OUTPUT_RESERVE_TOKENS}）`,
+          `输入 ${compacted.beforeTokens} → ${compacted.afterTokens} tokens，压缩 ${compacted.shrunkenToolResults} 条工具结果，省略 ${compacted.droppedTurns} 轮，窗口 ${llmConfig.contextTokens}，预留输出 ${reserve}`,
         );
       }
       // D3: surface an unresolvable overflow instead of silently overshooting.
@@ -532,10 +550,10 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
         );
         const overStep = addStep(
           '上下文超预算',
-          `压缩后仍超出预算 ${compacted.overflowTokens} tokens（上下文 ${compacted.afterTokens} / 预算 ${llmConfig.contextTokens}）；未向模型发送本轮请求。请调大「上下文预算」或减少持仓/标的数量。`,
+          `压缩后仍超出预算 ${compacted.overflowTokens} tokens（上下文 ${compacted.afterTokens} / 预算 ${llmConfig.contextTokens}）；未向模型发送本轮请求。请检查模型窗口、系统提示词与工具定义。`,
         );
         finishStep(overStep, 'error', `超出 ${compacted.overflowTokens} tokens`);
-        runError = `上下文超预算 ${compacted.overflowTokens} tokens，请调大上下文预算或缩小任务范围。`;
+        runError = `上下文超预算 ${compacted.overflowTokens} tokens（第 ${turns} 轮，压缩后输入 ${compacted.afterTokens}，输出预留 ${reserve}，窗口 ${llmConfig.contextTokens}），请检查模型窗口及工具定义。`;
         break;
       }
 
@@ -544,6 +562,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
       let result;
       try {
         result = await client.chat({
+          maxTokens: reserve,
           messages,
           tools: activeTools.length > 0 ? activeTools : undefined,
           signal: request.signal,
@@ -603,6 +622,11 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
         break;
       }
       if (result.toolCalls.length === 0) {
+        if (pendingAssets.size && !reminded && turns < maxTurns) {
+          reminded = true;
+          push({ role: 'user', content: `本批仍有 ${pendingAssets.size} 项未写回，仅补齐以下 assetId 的 save_asset_analysis，不重复已完成项。缺数据请明确标注，不能编造：${JSON.stringify([...pendingAssets])}` });
+          continue;
+        }
         finalText = resultText;
         converged = true;
         break;
@@ -637,6 +661,13 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
           parsedArgs = call.function.arguments ? (JSON.parse(call.function.arguments) as unknown) : {};
         } catch {
           parsedArgs = { _raw: truncate(call.function.arguments, 200) };
+        }
+        const assetId = (parsedArgs as { assetId?: string } | null)?.assetId;
+        if (assetBatch && name === 'save_asset_analysis' && assetId && !pendingAssets.has(assetId)) {
+          return { call, content: '[未执行] 非本批待写回持仓或已提交，请勿重复写入。' };
+        }
+        if (pendingAssets.size && name === 'save_dashboard_briefing') {
+          return { call, content: '[未执行] 请先写回本批全部持仓，再提交组合简报。' };
         }
 
         // D5: an identical read-only call already made in this run is answered
@@ -714,6 +745,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
           else failedOrders++;
         }
         if (outcome.ok || deferred) {
+          if (name === 'save_asset_analysis' && assetId) pendingAssets.delete(assetId);
           progressed = true;
           failureCounts.delete(dedupeKey);
           // Portfolio reads made before a write may now be stale.
@@ -838,10 +870,10 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
     );
     push({ role: 'user', content: WRAP_UP_INSTRUCTION });
     try {
-      const compacted = compactContext(messages, { budgetTokens: llmConfig.contextTokens,
-        outputReserveTokens: AGENT_OUTPUT_RESERVE_TOKENS, minRecentTurns: AGENT_MIN_RECENT_TURNS });
+      const compacted = compactContext(messages, compactOptions);
       if (compacted.overflowTokens) throw new Error('收尾上下文超预算，请缩小任务范围');
       const result = await client.chat({
+        maxTokens: reserve,
         messages: compacted.messages,
         signal: request.signal,
         onDelta: (delta) => {
@@ -898,6 +930,9 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
   }
 
   if (isAborted()) runError = CANCELLED_ERROR;
+  if (!runError && pendingAssets.size) {
+    runError = `本批仍有 ${pendingAssets.size} 项持仓分析未写回，保留已完成结果：${[...pendingAssets].join('、')}`;
+  }
   if (!runError && request.kind === 'crisis-analysis' && !successfulWrites.has('save_crisis_assessment')) {
     runError = '危机分析未提交评估，不能把文字总结视为已完成';
   }

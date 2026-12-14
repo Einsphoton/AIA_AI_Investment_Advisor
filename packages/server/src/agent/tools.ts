@@ -55,7 +55,7 @@ import type { IpoOfferRow } from '../types/models.js';
 import type { LlmToolSchema } from './llm.js';
 import { marketDay, reserve } from '../services/paper.js';
 import { budgetLine, computeBudgetStatus, stockReservations } from './budget.js';
-import { compactHolding, computePosition, hasOpenPosition, round, sparkFrom } from './positions.js';
+import { compactHolding, transactionsByAsset, computePosition, hasOpenPosition, round, sparkFrom } from './positions.js';
 import { recordToolEvidence, readToolEvidence } from './evidence.js';
 import {
   checkAnalysisRanges,
@@ -625,21 +625,46 @@ const getNewsTool: RegisteredTool = {
   },
 };
 
+// Leave room for the envelope so payload() never cuts the page mid-record.
+const pageFields = {
+  offset: { type: 'integer', description: '从 0 开始；后续页传上次 nextOffset，null 表示结束' },
+  limit: { type: 'integer', description: '最多返回条数（单页也受字符预算限制）' },
+};
+function listPage<T extends object>(rows: T[], args: Record<string, unknown>) {
+  const offset = Math.max(0, Math.floor(num(args, 'offset')));
+  const limit = Math.max(1, Math.floor(num(args, 'limit', rows.length)));
+  const page: object[] = [];
+  let remaining = MAX_RESULT_CHARS - 300;
+  for (let i = offset; i < rows.length && page.length < limit; i++) {
+    const item = Object.fromEntries(Object.entries(rows[i]).map(([key, v]) =>
+      [key, typeof v === 'string' && v.length > 360 ? `${v.slice(0, 360)}…（已精简）` : v]));
+    const size = JSON.stringify(item).length + 1;
+    if (size > remaining) {
+      if (!page.length) page.push({ ...Object.fromEntries(['id', 'market', 'type', 'code'].map(k => [k, item[k]])), 精简: true });
+      break;
+    }
+    remaining -= size;
+    page.push(item);
+  }
+  return { page, nextOffset: offset + page.length < rows.length ? offset + page.length : null };
+}
+
 const listAssets: RegisteredTool = {
   descriptor: {
     name: 'list_assets',
-    description: '列出用户全部持仓（份额、成本、现价、盈亏、备注、上次 AI 结论）。',
-    parameters: { type: 'object', properties: {}, required: [] },
+    description: '分页列出持仓（份额、成本、现价、盈亏、备注、上次 AI 结论摘要），详情用 get_asset。',
+    parameters: { type: 'object', properties: pageFields, required: [] },
   },
-  async handler(_args, ctx) {
+  async handler(args, ctx) {
     const assets = ctx.repo.listAssets();
-    const transactions = ctx.repo.listTransactions();
-    const holdings = assets.map((asset) => compactHolding(asset, transactions.filter((tx) => tx.assetId === asset.id)));
+    const byAsset = transactionsByAsset(ctx.repo.listTransactions());
+    const holdings = assets.map((asset) => compactHolding(asset, byAsset.get(asset.id) ?? []));
     const open = holdings.filter((h) => !h.closed);
+    const { page, nextOffset } = listPage(holdings, args);
     return ok(`持仓 ${holdings.length} 项（未平仓 ${open.length} 项）`, {
       count: holdings.length,
       openCount: open.length,
-      holdings,
+      holdings: page, nextOffset,
     });
   },
 };
@@ -681,6 +706,8 @@ const listWatchlist: RegisteredTool = {
     parameters: {
       type: 'object',
       properties: {
+        ...pageFields,
+        code: { type: 'string', description: '按代码查单个标的，避免拉取整池' },
         status: {
           type: 'string',
           enum: ['active', 'retired', 'all'],
@@ -693,7 +720,8 @@ const listWatchlist: RegisteredTool = {
   async handler(args, ctx) {
     const raw = str(args, 'status').toLowerCase();
     const status = raw === 'active' || raw === 'retired' ? raw : 'all';
-    const items = ctx.repo.listWatchlist(status).map((row) => ({
+    const code = str(args, 'code').toUpperCase();
+    const items = ctx.repo.listWatchlist(status).filter(row => !code || row.code.toUpperCase() === code).map((row) => ({
       id: row.id,
       name: row.name,
       code: row.code,
@@ -720,7 +748,8 @@ const listWatchlist: RegisteredTool = {
       retireStreak: row.retireStreak,
       createdAt: row.createdAt,
     }));
-    return ok(`标的 ${items.length} 项`, { count: items.length, status, items });
+    const { page, nextOffset } = listPage(items, args);
+    return ok(`标的 ${items.length} 项`, { count: items.length, status, nextOffset, items: page });
   },
 };
 

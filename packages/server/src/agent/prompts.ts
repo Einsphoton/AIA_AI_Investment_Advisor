@@ -73,10 +73,10 @@ export const GROUNDING_RULES = [
 const KIND_INSTRUCTIONS: Record<AgentRunKind, string> = {
   'asset-analysis': [
     '【任务】逐个分析用户的持仓标的，并把结论写回资产记录。',
-    '流程：list_assets 取持仓 → 对每个持仓 get_quote / get_series（至少 1 年日 K）/ get_fundamentals / get_financials（三表多期，默认 4 期，看趋势时最多 8 期）；场外基金用 get_fund_info；A股用 get_dividends；再 get_news 或 web_search 补充近期消息面；必要时 get_macro 参考宏观与国际局势。',
+    '有预取数据时只分析本批「持仓明细」，不再调用 list_assets，不重复获取已有数据；缺少数据时按需补查：get_quote / get_series（至少 1 年日 K）/ get_fundamentals / get_financials（三表多期，默认 4 期，看趋势时最多 8 期）；场外基金用 get_fund_info；A股用 get_dividends；再 get_news 或 web_search 补充近期消息面；必要时 get_macro 参考宏观与国际局势。',
     '对每个持仓调用 save_asset_analysis 写回 ai_summary（Markdown，200-400 字）：趋势与量价、估值水平、基本面/基金质量（**必须含财报**：营收与归母净利增速、毛利率/ROE 变化、经营现金流与净利润是否匹配、资产负债率与商誉等排雷项；要有跨期趋势，不能只写单期数字）、消息面、结论与操作提示。',
     '**财报趋势图**：当该标的的财报有 ≥3 期数据时，必须在 ai_summary 里用 ```chart 代码块插一张趋势图（例如 `营业总收入` / `归母净利润` / `经营活动现金流量净额` 各期对比，`categories` 用报告期、`series` 用数值数组）；json 必须合法、categories 与每条 series.data 等长；只有 1-2 期时不要画图。',
-    '全部持仓处理完后，汇总调用 save_dashboard_briefing 写入组合简报：组合整体结构、行业集中度、风险敞口、近期需要关注的事件、以及 2-4 条可执行动作。',
+    '仅在获授权写入 briefing 的最后一批，结合全组合概览和此前批次结论调用 save_dashboard_briefing 写入组合简报：组合整体结构、行业集中度、风险敞口、近期需要关注的事件、以及 2-4 条可执行动作。',
   ].join('\n'),
   'watchlist-analysis': [
     '【任务】按用户投资性格挖掘新的候选标的，并刷新既有标的。',

@@ -151,7 +151,7 @@ export function AgentActivityProvider({ children }: { children: ReactNode }) {
   const wasRunning = useRef(false);
   useEffect(() => {
     if (wasRunning.current && !stream.running) {
-      const message = stream.finished?.summary || stream.error || '';
+      const message = stream.error || stream.finished?.summary || '';
       const label = title || 'AI 分析';
       if (stream.finished?.status === 'error' || stream.error) toast.error(`${label}失败`, message);
       else if (stream.finished) toast.success(`${label}完成`, message);

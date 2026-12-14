@@ -212,7 +212,8 @@ export function useAgentStream(onEntity?: AgentStreamApi['onEntity']): AgentStre
         case 'run-finished':
           apply((p) => ({
             ...p,
-            running: false,
+            // A stream can have multiple batches with a long prefetch between them.
+            // Only done/onClose/cancel ends the operation, not a single run.
             finished: { status: event.status === 'error' ? 'error' : 'done', summary: event.summary },
             error: event.status === 'error' ? event.summary || event.error : p.error,
           }));

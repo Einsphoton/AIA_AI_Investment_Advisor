@@ -1,0 +1,103 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import type { AgentRun } from '@aia/shared';
+import { createRepo } from '../src/db/repo.js';
+import { runAssetAnalysis, type PipelineContext } from '../src/services/analytics.js';
+import { runAdvice } from '../src/services/advice.js';
+import type { AgentRunRequest } from '../src/types/agent.js';
+import { countMessagesTokens, estimateTokens } from '../src/agent/context.js';
+import { goalBudget, outputBudget, requestFrame } from '../src/agent/request-budget.js';
+import { executeTool } from '../src/agent/tools.js';
+
+function fixture(count: number, window: number, failBatch = 0) {
+  const repo = createRepo(':memory:'); repo.migrate();
+  const now = new Date().toISOString();
+  repo.saveSettings({ llm: { contextTokens: window, maxTokens: 8192 } });
+  for (let i = 0; i < count; i++) {
+    const id = `asset${i}`;
+    repo.createAsset({ id, name: `持仓${i}`, code: String(600000 + i), market: 'CN', type: 'stock', source: 'manual',
+      currency: 'CNY', note: '备注'.repeat(1200), price: 100, priceAt: now, prevClose: 98, dayChangePct: 2, spark: [], createdAt: now });
+    repo.updateAsset(id, { aiSummary: '历史分析'.repeat(1500) });
+    repo.addTransaction({ id: `tx${i}`, assetId: id, kind: 'buy', shares: 100, price: 80, fee: 0,
+      tradeDate: '2026-01-05', note: '', source: 'manual', createdAt: now });
+  }
+  const requests: AgentRunRequest[] = [];
+  const ctx: PipelineContext = { repo, logger: { info() {}, warn() {}, error() {}, debug() {} }, agent: {
+    tools: () => [], isConfigured: () => true, resume: async () => { throw Error('unexpected resume'); },
+    async run(request) {
+      requests.push(request);
+      const { systemPrompt, tools } = requestFrame(request.kind, repo.getSettings(), request.allowWrites!);
+      const tokens = countMessagesTokens([{ role: 'system', content: systemPrompt }, { role: 'user', content: request.goal }], tools);
+      assert.ok(tokens + outputBudget(window, 8192) <= window, `${tokens} input exceeds ${window}`);
+      assert.ok(estimateTokens(request.goal) <= goalBudget(repo, request.kind, request.allowWrites!));
+      const failed = requests.length === failBatch;
+      return { id: `r${requests.length}`, kind: request.kind, title: request.title, target: request.target ?? null,
+        status: failed ? 'error' : 'done', error: failed ? '数据源超时' : null, summary: '分析'.repeat(1000),
+        turns: 1, promptTokens: tokens, completionTokens: 0, startedAt: now, finishedAt: now, steps: [] };
+    },
+  } };
+  return { ctx, repo, requests };
+}
+
+for (const window of [16_384, 48_000]) test(`资产分批：${window} 窗口，37 个长历史持仓和超长单份财报均只处理一次`, async () => {
+  const { ctx, repo, requests } = fixture(37, window);
+  let macro = 0, reads = 0;
+  try {
+    const run = await runAssetAnalysis(ctx, undefined, {
+      async collectMacro() { macro++; return { items: ['数据'] }; },
+      async collectInstrumentData(asset) {
+        reads++;
+        return { data: { quote: { price: 100 }, financials: '报'.repeat(asset.code === '600000' ? 90000 : 1600) }, warnings: [] };
+      },
+    });
+    assert.equal(run.status, 'done');
+    assert.equal(macro, 1); assert.equal(reads, 37);
+    assert.ok(requests.length >= 4);
+    const batches = requests.map(r => JSON.parse(r.goal.split('\n').at(-1)!));
+    const rows = batches.flatMap(b => b.持仓明细);
+    assert.deepEqual(rows.map(row => row.标的信息.id), repo.listAssets().map(a => a.id));
+    assert.ok(rows.every(r => r.市场数据.quote.price === 100));
+    assert.ok(rows.find(r => r.标的信息.code === '600000').数据缺失.length);
+    assert.ok(requests.slice(0, -1).every(r => !r.allowWrites?.includes('briefing')));
+    assert.ok(requests.at(-1)!.allowWrites?.includes('briefing'));
+    assert.equal(batches.at(-1).全组合概览.find((r: {market:string}) => r.market === 'CN').数量, 37);
+    assert.ok(batches.at(-1).前批摘要.length);
+  } finally { repo.close(); }
+});
+
+test('中间批失败保留失败状态，后批不覆盖组合简报，不漏报失败批次', async () => {
+  const { ctx, repo, requests } = fixture(26, 48000, 2);
+  const runs: AgentRun[] = [];
+  try {
+    const result = await runAssetAnalysis(ctx, r => runs.push(r), {
+      async collectMacro() { return {}; }, async collectInstrumentData() { return { data: {}, warnings: [] }; },
+    });
+    assert.equal(requests.length, 3);
+    assert.deepEqual(runs.map(r => r.status), ['done', 'error', 'done']);
+    assert.equal(result.status, 'error');
+    assert.ok(requests.every(r => !r.allowWrites?.includes('briefing')));
+    assert.equal(repo.getKv('dashboard.briefing'), undefined);
+  } finally { repo.close(); }
+});
+
+test('大组合决策保持单个模拟账本，180 项用完整紧凑索引，持仓分页返回合法 JSON', async () => {
+  const { ctx, repo, requests } = fixture(180, 48000);
+  try {
+    await runAdvice(ctx);
+    assert.equal(requests.length, 1);
+    const index = JSON.parse(requests[0].goal.split('持仓（含成本与盈亏）：')[1].split('\n')[0]);
+    assert.equal(index.省略数, 0);
+    assert.equal(index.明细.length, 180);
+    let offset: number | null = 0;
+    const ids: string[] = [];
+    do {
+      const response = await executeTool('list_assets', JSON.stringify({ offset }), { repo, logger: ctx.logger, kind: 'advice',
+        runId: 'page', batchId: 'page', sink() {}, allowWrites: new Set(), target: null });
+      const page = JSON.parse(response.content);
+      ids.push(...page.holdings.map((r: {id:string}) => r.id));
+      assert.ok(page.nextOffset === null || page.nextOffset > offset);
+      offset = page.nextOffset;
+    } while (offset !== null);
+    assert.deepEqual(ids, repo.listAssets().map(r => r.id));
+  } finally { repo.close(); }
+});

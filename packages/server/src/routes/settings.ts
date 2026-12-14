@@ -76,6 +76,7 @@ const llmSchema = z.object({
   model: z.string().optional(),
   temperature: z.number().min(0).max(2).optional(),
   maxTokens: z.number().int().positive().optional(),
+  contextTokens: z.number().int().positive().optional(),
   fastModel: z.string().optional(),
   timeoutMs: z.number().int().positive().optional(),
 });

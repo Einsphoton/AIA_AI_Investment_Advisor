@@ -9,7 +9,8 @@
  *     truncated payload (`Unterminated string in JSON`) that it then re-fetches.
  *     A goal that cannot fit its budget surfaces as `overflowTokens`, honestly,
  *     until the producer shrinks it.
- *  2. The most recent `minRecentTurns` turns stay byte-for-byte intact. A "turn"
+ *  2. The most recent `minRecentTurns` turns stay byte-for-byte intact by default.
+ *     Pipelines can opt into a final emergency pass over recent tool bodies. A "turn"
  *     is a user message in a chat and an assistant+tool group in a pipeline run
  *     (which has exactly one user message) — see {@link protectBoundary}.
  *  3. When compaction runs, every older `tool` result shrinks to at most
@@ -68,6 +69,8 @@ export interface CompactOptions {
   minRecentTurns?: number;
   /** Tokens reserved for the answer (default `AGENT_OUTPUT_RESERVE_TOKENS`). */
   outputReserveTokens?: number;
+  /** Pipeline only: if the normal protected window cannot fit, bound tool bodies, not the goal. */
+  fitRecentTools?: boolean;
 }
 
 export interface CompactResult {
@@ -171,6 +174,41 @@ function shrinkToolResult(content: string, name: string | undefined): string {
   const room = Math.max(0, AGENT_OLD_TOOL_RESULT_CHARS - prefix.length - 1);
   if (room === 0) return prefix.slice(0, AGENT_OLD_TOOL_RESULT_CHARS);
   return `${prefix}${content.slice(0, room)}…`;
+}
+
+/** Keep each tool reply paired with its exact call. Share the remaining budget across
+ * large replies; small ones (notably write receipts) stay intact. Excerpts are explicitly
+ * labelled text, not a broken JSON document or a fabricated complete data series. */
+function fitToolBodies(messages: LlmMessage[], excess: number): number {
+  if (excess <= 0) return 0;
+  const bodies = messages.flatMap(message => {
+    if (message.role !== 'tool' || !message.content) return [];
+    const tokens = estimateTokens(message.content);
+    return tokens > 96 ? [{ message, tokens, content: message.content }] : [];
+  }).sort((a, b) => a.tokens - b.tokens);
+  let room = bodies.reduce((sum, b) => sum + b.tokens, 0) - excess;
+  let changed = 0;
+  for (const [i, { message, tokens, content }] of bodies.entries()) {
+    const cap = Math.max(96, Math.floor(room / (bodies.length - i)));
+    if (tokens <= cap) { room -= tokens; continue; }
+    const untrusted = content.includes('<<UNTRUSTED_WEB_CONTENT>>');
+    const text = untrusted ? content.replaceAll(/<<\/?UNTRUSTED_WEB_CONTENT>>/g, '') : content;
+    const excerpt = (n: number) => {
+      const preview = text.slice(0, n).replace(/[\uD800-\uDBFF]$/, '');
+      return JSON.stringify({ notice: `${COMPACTED_TOOL_MARKER} 仅摘录，缺失部分不可推断`, status: toolStatus(content),
+        preview: untrusted ? `<<UNTRUSTED_WEB_CONTENT>>${preview}<</UNTRUSTED_WEB_CONTENT>>` : preview });
+    };
+    let lo = 0, hi = Math.min(text.length, cap * 4);
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (estimateTokens(excerpt(mid)) <= cap) lo = mid;
+      else hi = mid - 1;
+    }
+    message.content = excerpt(lo);
+    room -= estimateTokens(message.content);
+    changed++;
+  }
+  return changed;
 }
 
 function cloneMessage(message: LlmMessage): LlmMessage {
@@ -327,7 +365,7 @@ function protectBoundary(work: LlmMessage[], minRecentTurns: number): number {
  * the input array and its messages are never mutated.
  */
 export function compactContext(messages: LlmMessage[], options: CompactOptions): CompactResult {
-  // At least one turn always stays verbatim: `minRecentTurns: 0` would make the
+  // Protect at least one turn initially: `minRecentTurns: 0` would make the
   // boundary `undefined` and silently protect the whole transcript.
   const minRecentTurns = Math.max(1, options.minRecentTurns ?? AGENT_MIN_RECENT_TURNS);
   const outputReserveTokens = Math.max(0, options.outputReserveTokens ?? AGENT_OUTPUT_RESERVE_TOKENS);
@@ -339,7 +377,18 @@ export function compactContext(messages: LlmMessage[], options: CompactOptions):
 
   // Recent turns are protected: everything from the boundary onwards is
   // untouchable (system messages always are).
-  const protectFrom = protectBoundary(work, minRecentTurns);
+  let protectFrom = protectBoundary(work, minRecentTurns);
+  // If several protected thinking traces alone exhaust the window, allow older
+  // complete groups to leave. Never edit reasoning_content or call arguments.
+  if (options.fitRecentTools && beforeTokens > budget) {
+    const groups = collectToolGroups(work);
+    const protectedSet = work.filter((m, i) => i >= protectFrom || m.role === 'system' || m.role === 'user');
+    const reclaimable = protectedSet.reduce((sum, m) => sum + (m.role === 'tool'
+      ? Math.max(0, estimateTokens(m.content ?? '') - 96) : 0), 0);
+    if (groups.length > 1 && countMessagesTokens(protectedSet, tools) - reclaimable + 64 > budget) {
+      protectFrom = groups[groups.length - 1].assistant;
+    }
+  }
   // Capture the protected window by identity *before* any mutation: step 2
   // rewrites `work`, so a later `slice(protectFrom)` would point at the wrong
   // messages (that is exactly the bug the hard-trim pass must not repeat).
@@ -433,6 +482,9 @@ export function compactContext(messages: LlmMessage[], options: CompactOptions):
     repaired = repairOrphanTools(repaired.messages);
   }
 
+  if (options.fitRecentTools && beforeTokens > budget) {
+    shrunkenToolResults += fitToolBodies(repaired.messages, countMessagesTokens(repaired.messages, tools) - budget);
+  }
   const afterTokens = countMessagesTokens(repaired.messages, tools);
 
   return {
