@@ -18,7 +18,7 @@ import { NOT_CONFIGURED_MESSAGE } from '../agent/llm.js';
 import type { AgentRunRequest, AgentRuntime, LoggerLike } from '../types/agent.js';
 import { runAssetAnalysis, runIpoAnalysis, runWatchlistAnalysis, type PipelineContext } from '../services/analytics.js';
 import { runCrisisAnalysis } from '../services/crisis-pipeline.js';
-import { latestRunSummary, runFullPipeline } from '../services/advice.js';
+import { latestRunSummary, runAdvice, runFullPipeline } from '../services/advice.js';
 import { AUTO_RETRY_MAX_ATTEMPTS } from '../services/auto-retry.js';
 import { runExclusive } from '../services/pipeline-lock.js';
 
@@ -157,6 +157,10 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
   // 经济危机预测：确定性快照 + AI 情景推演（独立 run kind `crisis-analysis`）。
   app.post('/api/crisis/analyze', async (request, reply) => {
     await streamPipeline(request, app, reply, 'manual:crisis-analysis', (context) => runCrisisAnalysis(context));
+  });
+
+  app.post('/api/advice/quick', async (request, reply) => {
+    await streamPipeline(request, app, reply, 'manual:paper', runAdvice);
   });
 
   app.post('/api/advice/generate', async (request, reply) => {

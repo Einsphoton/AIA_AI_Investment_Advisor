@@ -1616,11 +1616,13 @@ class SqliteRepo implements Repo {
     return this.getAdvice(id);
   }
 
-  expirePendingAdvice(exceptBatchId?: string): number {
+  expirePendingAdvice(exceptBatchId?: string, instrument?: AdviceRow['instrument']): number {
     return this.run(
       `UPDATE advice SET status = 'expired', decided_at = ?
-       WHERE status = 'pending' AND (? IS NULL OR IFNULL(batch_id, '') <> ?)`,
+       WHERE status = 'pending' AND (? IS NULL OR instrument = ?) AND (? IS NULL OR IFNULL(batch_id, '') <> ?)`,
       nowIso(),
+      instrument ?? null,
+      instrument ?? null,
       exceptBatchId ?? null,
       exceptBatchId ?? null,
     ).changes;

@@ -289,3 +289,143 @@ test('非流式回退拿到空结论时报「空响应」，不得谎报达到�
     closeAndRemove(repo, dir);
   }
 });
+
+test('收到 [DONE] 立即完成，不等网关关闭 SSE 连接', { timeout: 5000 }, async () => {
+  const fake = await startFakeLlm((_request, res) => {
+    sseHeaders(res);
+    res.write('data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    const run = await runAgent(deps, { kind: 'custom', title: 'SSE', goal: 'test' });
+    assert.equal(run.summary, 'OK');
+    assert.equal(fake.requests(), 1);
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+test('网关直接回 JSON 不重复请求；超过六条工具调用完整配对', async () => {
+  let replies = 0;
+  const fake = await startFakeLlm(({ requestNo, body }, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (requestNo === 1) {
+      const tool_calls = Array.from({ length: 8 }, (_, i) => ({ id: `call_${i}`, type: 'function', function: { name: 'get_budget', arguments: JSON.stringify({ i }) } }));
+      res.end(JSON.stringify({ choices: [{ message: { tool_calls }, finish_reason: 'tool_calls' }] }));
+    } else {
+      replies = (body.messages as Array<{role:string}>).filter(m => m.role === 'tool').length;
+      res.end(JSON.stringify({ choices: [{ message: { content: 'done' }, finish_reason: 'stop' }] }));
+    }
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    const run = await runAgent(deps, { kind: 'custom', title: '批量', goal: 'test' });
+    assert.equal(run.status, 'done');
+    assert.equal(replies, 8); assert.equal(fake.requests(), 2);
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+test('连续两轮无新结果自动收尾，不拿工具调用前的文字当结论', async () => {
+  const fake = await startFakeLlm(({ body }, res) => {
+    if (body.tools) writeToolCallTurn(res, '准备读取');
+    else writeTextTurn(res, '数据不足');
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    const run = await runAgent(deps, { kind: 'advice', title: '模拟', goal: 'test' });
+    assert.equal(fake.requests(), 4);
+    assert.equal(run.status, 'error');
+    assert.match(run.summary, /数据不足/);
+    assert.equal(repo.listAdvice().length, 0);
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+test('确定性上下文 400 不重试，不因非流式降级重复付费', async () => {
+  const fake = await startFakeLlm((_request, res) => { res.writeHead(400); res.end('context_length_exceeded'); });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    const run = await runAgent(deps, { kind: 'custom', title: '超限', goal: 'test' });
+    assert.equal(run.status, 'error'); assert.equal(fake.requests(), 1);
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+test('断线续跑自动补齐遗失的工具结果，既不重放写入也不丢原始消息', async () => {
+  let repaired = false;
+  const fake = await startFakeLlm(({ body }, res) => {
+    const messages = body.messages as Array<{ role: string; content: string; tool_call_id?: string }>;
+    repaired = messages.some(m => m.role === 'tool' && m.tool_call_id === 'lost' && m.content.includes('执行结果未知'));
+    writeTextTurn(res, '完成');
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    const id = seedInterruptedRun(repo, 'aaaaaaaa-ffff-ffff-ffff-000000000000');
+    repo.addRunMessage({ id: 'lost', runId: id, index: 4, role: 'assistant', content: '',
+      toolCalls: JSON.stringify([{ id: 'lost', type: 'function', function: { name: 'create_advice', arguments: '{}' } }]),
+      toolCallId: null, name: null, reasoningContent: null, createdAt: new Date().toISOString() });
+    const run = await runAgent(deps, { kind: 'custom', title: '模拟', goal: '', resumeRunId: id });
+    assert.equal(run.status, 'done'); assert.ok(repaired);
+    assert.equal(repo.listAdvice().length, 0);
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+test('请求退避期间超时应为 LLM 超时而非用户取消，不重新打开超时窗口', async () => {
+  const fake = await startFakeLlm((_request, res) => { res.writeHead(429, { 'Retry-After': '5' }); res.end('busy'); });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    repo.saveSettings({ llm: { timeoutMs: 150 } });
+    const run = await runAgent(deps, { kind: 'custom', title: '超时', goal: 'test' });
+    assert.match(run.error ?? '', /超时/); assert.equal(fake.requests(), 1);
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+test('空持仓、空期权研究与空打新范围保留运行记录，不请求模型', async () => {
+  const fake = await startFakeLlm((_, res) => writeTextTurn(res, 'unexpected'));
+  const { repo, deps, dir } = tempRepo(fake.baseUrl);
+  try {
+    for (const [kind, target] of [['asset-analysis','assets:0'], ['ipo-analysis','ipo:0'], ['option-advice','option:0']] as const) {
+      const run = await runAgent(deps, { kind, target, title: '空范围', goal: '无可分析标的' });
+      assert.equal(repo.getRun(run.id)?.status, 'done');
+      assert.equal(run.turns, 0);
+    }
+    assert.equal(fake.requests(), 0);
+  } finally { closeAndRemove(repo, dir); await fake.stop(); }
+});
+
+test('SSE 连接中途关闭时不能把半句当成最终答复', async () => {
+  const fake = await startFakeLlm((_, res) => {
+    sseHeaders(res);
+    res.end('data: {"choices":[{"delta":{"content":"只完成了一半"},"finish_reason":null}]}\n\n');
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    const run = await runAgent(deps, { kind: 'advice', title: '中途断开', goal: '测试' });
+    assert.equal(run.status, 'error');
+    assert.match(run.error!, /提前中断/);
+    repo.saveSettings({ persona: 'value' });
+    const retry = await runAgent(deps, { kind: 'advice', title: '跨性格续跑', goal: '', resumeRunId: run.id });
+    assert.match(retry.error!, /投资性格已变更/);
+    assert.equal(fake.requests(), 1);
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+test('阶段预取独立计时：不占推理轮次，空范围也保留轨迹，旧运行不虚构预取时间', async () => {
+  const fake = await startFakeLlm((_request, res) => writeTextTurn(res, FINAL_TEXT));
+  const { deps, repo, dir } = tempRepo(fake.baseUrl);
+  try {
+    const preparationStartedAt = Date.now() - 1234;
+    const events: AgentEvent[] = [];
+    const request = { kind: 'asset-analysis' as const, title: '测试计时', goal: '测试', preparationStartedAt };
+    const run = await runAgent(deps, { ...request, sink: event => events.push(event) });
+    assert.equal(run.turns, 1);
+    assert.equal(run.steps[0].label, '数据预取与准备');
+    assert.equal(run.steps[0].startedAt, new Date(preparationStartedAt).toISOString());
+    assert.equal(run.steps[0].finishedAt, run.startedAt);
+    assert.equal(run.steps[1].index, 1);
+    assert.ok(events[1].type === 'step' && events[1].step.status === 'done');
+    const empty = await runAgent(deps, { ...request, target: 'assets:0' });
+    assert.equal(empty.turns, 0);
+    assert.equal(empty.steps.length, 1);
+    assert.deepEqual(empty.steps, repo.listSteps(empty.id));
+    const legacy = await runAgent(deps, { ...request, preparationStartedAt: undefined, target: 'assets:0' });
+    assert.equal(legacy.steps.length, 0);
+    assert.equal(fake.requests(), 1);
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});

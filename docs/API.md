@@ -234,7 +234,12 @@ run-started  → ( step | progress | text | metrics | tool-call | tool-result | 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/advice` | `{ items: AdviceItem[], budget: BudgetStatus }`；`?status=pending\|confirmed\|rejected`。每条建议都带 `holding`（我的持仓快照，见上） |
-| POST | `/api/advice/generate` | **AI 投资建议**（SSE）：先跑资产分析 → 标的分析 → **打新分析** → 汇总生成建议（受预算约束） |
+| POST | `/api/advice/generate` | 全量研究（SSE）：资产 → 标的 → 危机 → 打新 → 期权研究（可关闭）→ 模拟决策。上游阶段失败不启动决策。 |
+| POST | `/api/advice/quick` | 快速模拟决策（SSE），复用已有研究，仍刷新模拟估值、校验报价。 |
+| GET | `/api/advice/paper` | 当前性格的 `PaperReport`，不请求外部行情。 |
+| POST | `/api/advice/paper/refresh` | 更新模拟估值和撮合，返回 `PaperReport`（含行情警告）；不调用模型。 |
+| POST | `/api/advice/paper/replay` | 入参 `RiskReplayInput`，返回 `RiskReplay`。手动、只读，不调用模型，不计入复核资格。 |
+| POST | `/api/advice/paper/:id/review` | 人工复核当日新模拟单，返回 `{ message }`；不满足条件或重复生成返回 409。受工具审批、真实预算设置和持仓校验约束，不写入成交流水。 |
 | POST | `/api/advice/:id/reject` | 驳回（本次不采纳）→ `AdviceItem`（`status=rejected`） |
 | POST | `/api/advice/:id/confirm` | 入参 `ConfirmAdviceInput`（实际份额/单价/日期）→ `{ advice: AdviceItem, asset: AssetDetail }`，写入交易并更新持仓。**与 `/api/assets/:id/transactions` 同源校验**：卖出份额超过持仓、或卖出日期早于可用持仓形成时间 → **409 CONFLICT**。仅用于股票建议：`instrument='option'` 的建议一律 **400** 并指向下面的期权端点 |
 | POST | `/api/advice/:id/confirm-option` | **期权建议专用**：入参 `ConfirmOptionAdviceInput`（张数/每股价权利金/到期日/行权价/费用/日期）→ `ConfirmOptionAdviceResult`，创建 `option_contracts` 合约。**不写股票流水**（权利金与交割体现见 §13） |
@@ -242,6 +247,10 @@ run-started  → ( step | progress | text | metrics | tool-call | tool-result | 
 | GET | `/api/advice/outcomes` | **建议结果追踪**（只读）：`{ items: AdviceOutcome[], stats: AdviceOutcomeStats }` |
 | POST | `/api/advice/outcomes/track` | 重算一次追踪 → `{ items, stats, tracked: AdviceOutcomeTrackResult }` |
 | GET | `/api/budget` | 当月各市场预算使用情况 `BudgetStatus` |
+
+**模拟报告**：`PaperReport.limits` 给出当前性格的单标的、市场仓位、回撤、波动上限。`evaluation[].risk` 包含已投和含挂买仓位、最大持仓、近期最高持仓相关性、成交笔数、费用、换手、`performance`、暂停加仓原因 `buyBlock` 及复核阻碍 `reviewBlocks`。指标不可用时返回 `null`。`reviewable` 仅表示市场达到门槛；申请复核以 `reviewableIds` 为准，服务端会重新校验，包括反证 `counterEvidence`、失效条件 `invalidation` 和重复申请。
+
+**历史仓位规则对比**：请求示例 `{"market":"CN","code":"510300","type":"etf","capital":100000,"feeBps":10}`。市场 `CN/HK/US`，品种 `stock/etf`，初始资金 `(0, 1e10]`，单边成本 `[0, 200]` bp。响应含输入、区间、基准与标的涨跌、六种性格的 `rows`、来源和警告。无效参数、缺失行情或最近连续对齐日线不足 187 条返回 400。算法与限制见[模拟决策与 Agent 诊断](AGENT-OPTIMIZATION.md)。
 
 ### 6.1 建议结果追踪（确定性，不经过 LLM）
 

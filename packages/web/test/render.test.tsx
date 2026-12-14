@@ -16,6 +16,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { renderToString } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
+import { Exposure, RiskDetails, ReplayResults } from '../src/pages/PaperResearch';
+import type { PaperReport, RiskReplay } from '@aia/shared';
 import type { AgentRunSummary, AssetSummary, InferenceMetrics, IpoOffer, SeriesPoint } from '@aia/shared';
 import {
   DEFAULT_LLM,
@@ -2260,4 +2262,31 @@ test('Dashboard 危机小卡：风险分变化沿用「正 = 风险上升」的�
   assert.ok(/scoreChangeText/.test(view) && /持平/.test(view), '0 要显示「持平」，与 null（—）区分');
   const page = readSource('pages', 'Dashboard.tsx');
   assert.ok(/scoreChangeTone\(crisis\.scoreChange\)/.test(page), '小卡必须按 scoreChange 的语义着色');
+});
+
+test('模拟组合风险面板：不能用 0 冒充缺样本的比率，展示仓位、暂停原因和相关性', () => {
+  const limits = { singlePct:20, investedPct:90, drawdownPct:15, volatilityPct:20 };
+  const performance = { samples:5, volatilityPct:null, trackingErrorPct:null, sharpe:null, sortino:null,
+    informationRatio:null, currentDrawdownPct:16, maxDrawdownPct:18 };
+  const entry: PaperReport['evaluation'][number] = { market:'US', currency:'USD', benchmark:'SPY', available:300,
+    observed:5, returnPct:-16, excessPct:-5, drawdownPct:18, reviewable:false,
+    risk: { performance, fees:3, fills:2, turnoverPct:12, investedPct:20, committedPct:30, buyBlock:'近期回撤超限',
+      reviewBlocks:['最大回撤未达标'], largest:{ code:'ABCD', weightPct:20 },
+      correlation:{ codes:['ABCD','EFGH'], value:0.91, samples:30, asOf:'2026-01-01' } } };
+  const book: PaperReport = { persona:'balanced', limits, accounts:[], orders:[], reviewableIds:[], objective:'均衡', horizon:'',
+    sessions:120, warnings:[], evaluation:[entry] };
+  const html = renderToString(<><Exposure entry={entry} limits={limits} /><RiskDetails book={book} /></>);
+  for (const label of ['只减不增','近期回撤超限','30.00%','夏普','最大回撤未达标','ABCD / EFGH','0.91','<td>—</td>']) assert.ok(html.includes(label), label);
+  assert.doesNotMatch(html, /NaN|Infinity/);
+});
+
+test('历史验证面板明确显示当前性格、期间、费用和窗口属性', () => {
+  const data: RiskReplay = { input: { market:'HK', code:'00001', type:'stock', capital:100000, feeBps:10 },
+    benchmark:'测试基准', benchmarkPct:5, underlyingPct:12, benchmarkHoldoutPct:1, sources:['test'],
+    start:'2025-06-01', end:'2026-01-02', holdoutStart:'2025-10-01', warnings:['测试提示'],
+    rows:[{ persona:'steady', returnPct:2, holdoutPct:1, passivePct:1, rollingWins:2, rollingWindows:3, fees:11, trades:2,
+      performance: { samples:140, volatilityPct:12, trackingErrorPct:10, sharpe:1, sortino:1,
+        informationRatio:-0.5, currentDrawdownPct:3, maxDrawdownPct:4 } }] };
+  const html = renderToString(<ReplayResults data={data} persona="steady" />);
+  for (const label of ['00001','稳健型','当前','成交 / 费用','2025-10-01','窗口重叠','测试提示']) assert.ok(html.includes(label), label);
 });

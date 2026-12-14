@@ -67,10 +67,10 @@ export interface RetryJob {
   /** 原始步骤开关：整条流水线重跑时使用。 */
   flags: PipelineStepFlags;
   /**
-   * 进程中断自愈专用：续跑完被中断的阶段后，还要补跑这次流水线**没来得及执行**的阶段。
+   * 续跑完中断或暂时失败的阶段后，补跑这次流水线尚未执行的阶段。
    *
    * 值为「原始 flags 再跳过已完成阶段」后的开关；执行时会再跳过本次已成功 resume 的
-   * 阶段。只在启动自愈创建的任务里出现（正常运行失败时所有阶段都已执行过，不需要）。
+   * 阶段。研究未完成时，模拟决策需要等到恢复后再执行。
    */
   followUpFlags?: PipelineStepFlags;
   /** 最近一次失败原因（界面展示 / 诊断）。 */
@@ -130,6 +130,9 @@ export function markAutoResumed(
  * 与 `agent/runtime.ts`（resume 无轨迹）。改文案时这里必须同步 —— 有单测覆盖。
  */
 const FATAL_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
+  { pattern: /上下文超预算|context_length_exceeded|HTTP (400|413|422)\b/, reason: '请求格式或上下文超限，原样重试无效' },
+  { pattern: /投资性格已变更|模型输出不完整|模拟订单均未通过校验|模拟账本读取失败|模拟计划与最终结论冲突/, reason: '需要调整输入或检查模拟账户' },
+  { pattern: /工具连续两轮没有新结果/, reason: '重复工具调用无进展，需检查后再继续' },
   { pattern: /未配置 API Key/, reason: '未配置 API Key' },
   { pattern: /认证失败|HTTP 401|HTTP 403/, reason: '认证失败（Key 或权限问题）' },
   { pattern: /账户余额或套餐额度不足|HTTP 402/, reason: '账户余额/套餐额度不足' },

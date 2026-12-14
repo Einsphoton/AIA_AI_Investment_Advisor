@@ -179,6 +179,7 @@ export function previousAssessmentSummary(
  * → 交给 Agent Loop（kind='crisis-analysis'，只授予 crisis 写权限）。
  */
 export async function runCrisisAnalysis(context: PipelineContext): Promise<AgentRun> {
+  const preparationStartedAt = Date.now();
   const { repo, agent, logger, sink } = context;
 
   // 1) 预取确定性快照：失败降级为空快照 + warning，绝不抛（分析仍要能落一次 run）。
@@ -260,6 +261,7 @@ export async function runCrisisAnalysis(context: PipelineContext): Promise<Agent
   ].join('\n');
 
   const run = await agent.run({
+    preparationStartedAt,
     kind: 'crisis-analysis',
     title: 'AI 经济危机预测',
     goal,

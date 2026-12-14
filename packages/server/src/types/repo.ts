@@ -151,7 +151,7 @@ export interface Repo {
   createAdvice(input: NewAdvice): AdviceRow;
   updateAdvice(id: string, patch: Partial<Omit<AdviceRow, 'id'>>): AdviceRow | undefined;
   /** Expires every still-pending advice of an earlier batch. */
-  expirePendingAdvice(exceptBatchId?: string): number;
+  expirePendingAdvice(exceptBatchId?: string, instrument?: AdviceRow['instrument']): number;
 
   /* ── advice outcomes（物化结果，可确定性重建） ────────────────────────────── */
   upsertAdviceOutcome(input: AdviceOutcomeRow): AdviceOutcomeRow;

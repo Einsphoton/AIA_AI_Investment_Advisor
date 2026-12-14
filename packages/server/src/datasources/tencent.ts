@@ -43,6 +43,7 @@ const REFERER = 'https://gu.qq.com/';
 /** Tencent's `q=` symbol for a market/code pair. */
 export function tencentSymbol(market: Market, code: string): string {
   const clean = code.trim().toUpperCase();
+  if (market === 'CN' && clean === '000300') return 'sh000300';
   if (market === 'CN') return `${/^[659]/.test(clean) ? 'sh' : 'sz'}${clean}`;
   if (market === 'HK') return `hk${clean.padStart(5, '0')}`;
   return `us${clean}`;

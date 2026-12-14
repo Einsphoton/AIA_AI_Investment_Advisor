@@ -59,6 +59,7 @@ export function emUsCode(code: string): string {
 export function emSecid(market: Market, code: string): string {
   const clean = code.trim().toUpperCase();
   if (market === 'CN') {
+    if (clean === '000300') return '1.000300'; // 沪深 300，不能按深市普通股票解析
     // 6/5/9 → 沪市(1), 0/3/1/2 → 深市(0); A股用 1. 也能命中多数标的。
     const prefix = /^[659]/.test(clean) ? '1' : '0';
     return `${prefix}.${clean}`;
@@ -99,6 +100,7 @@ export function emSecidCandidates(market: Market, code: string): string[] {
     return remembered ? [remembered, ...all.filter((secid) => secid !== remembered)] : all;
   }
   const primary = emSecid(market, code);
+  if (primary === '1.000300') return [primary];
   if (market === 'CN') return [primary, primary.startsWith('1.') ? `0.${code}` : `1.${code}`];
   return [primary];
 }

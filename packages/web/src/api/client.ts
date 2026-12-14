@@ -6,6 +6,9 @@
  */
 import type {
   AdviceItem,
+  PaperReport,
+  RiskReplay,
+  RiskReplayInput,
   AdviceOutcomesResponse,
   AdviceOutcomesTrackResponse,
   AgentRun,
@@ -301,6 +304,10 @@ export const api = {
 
   /* ── advice ───────────────────────────────────────────────────────────── */
   advice: {
+    reviewPaper: (id: string) => request<{ message: string }>(`/advice/paper/${encodeURIComponent(id)}/review`, json({})),
+    replay: (input: RiskReplayInput) => request<RiskReplay>('/advice/paper/replay', json(input)),
+    paper: () => request<PaperReport>('/advice/paper'),
+    refreshPaper: () => request<PaperReport>('/advice/paper/refresh', json({})),
     list: (status?: string) => request<{ items: AdviceItem[]; budget: BudgetStatus }>(`/advice${qs({ status })}`),
     reject: (id: string) => request<AdviceItem>(`/advice/${encodeURIComponent(id)}/reject`, json({})),
     confirm: (id: string, input: ConfirmAdviceInput) =>

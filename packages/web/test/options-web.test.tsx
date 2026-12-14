@@ -305,7 +305,7 @@ const candidateResponse: OptionCandidatesResponse = {
 /* ─────────────────────── ① 建议页：期权卡片 ─────────────────────── */
 
 test('期权建议卡片：策略 / 行权价 / 到期 / 年化 / 安全垫 / 被行权概率与「期权」徽标都在', () => {
-  const html = render(<OptionAdviceCard item={hkPutAdvice} busyId={null} onConfirm={() => undefined} onReject={() => undefined} />);
+  const html = render(<OptionAdviceCard now={new Date(2026, 10, 1)} item={hkPutAdvice} busyId={null} onConfirm={() => undefined} onReject={() => undefined} />);
 
   // 徽标：必须能一眼分清「这是期权」以及是哪一种卖权策略。
   assert.ok(html.includes('期权'), '卡片缺少「期权」徽标');
@@ -686,27 +686,21 @@ test('建议页接线：期权卡片走独立确认弹窗，且现有断言结�
   assert.ok(advice.includes('推荐理由'), '打新表格的「推荐理由」列不能被改动');
 });
 
-test('建议页分区顺序：正股买卖 → 打新 → 期权卖权（预算卡仍在最上方）', () => {
+test('建议页分区顺序：模拟组合 → 真实预算与历史建议 → 打新 → 期权研究', () => {
   const advice = readSource('pages', 'Advice.tsx');
-  const lines = advice.split('\n');
-  const lineOf = (title: string): number => {
-    const index = lines.findIndex((line) => line.trim() === title || (title === '建议列表（' && line.trim().startsWith('建议列表（')));
-    assert.ok(index >= 0, `Advice.tsx 缺少标题行「${title}」`);
-    return index;
-  };
-
-  const budget = lineOf('本月投资预算');
-  const stock = lineOf('建议列表（');
-  const ipo = lineOf('打新建议');
-  const option = lineOf('期权卖权建议');
-
-  assert.ok(budget < stock, '预算卡（含「AI 投资建议」按钮）必须仍在最上方');
+  const paper = advice.indexOf('>模拟组合 <Badge');
+  const budget = advice.indexOf('真实账户 · 本月投资预算');
+  const stock = advice.indexOf('真实账户建议（');
+  const ipo = advice.indexOf('打新建议\n');
+  const option = advice.indexOf('期权研究与历史建议\n');
+  assert.ok(paper >= 0 && paper < budget && budget < stock, '模拟组合和真实预算必须分开，模拟优先');
+  assert.ok(advice.includes('/advice/quick') && advice.includes('/advice/generate'));
   assert.ok(stock < ipo, '正股买卖建议必须排在打新建议之前');
   assert.ok(ipo < option, '打新建议必须排在期权卖权建议之前');
 
   // 位置变了，跨区引用也要跟着改：正股卡现在在期权卡**上方**。
-  assert.ok(advice.includes('已在下方「期权卖权建议」卡片里逐条展开'), '正股卡里的跨区指引必须改成「下方」');
-  assert.ok(!advice.includes('已在上方「期权卖权建议」卡片里逐条展开'), '不能留下指向错误方向的旧文案');
+  assert.ok(advice.includes('已在下方「期权研究与历史建议」卡片里逐条展开'), '正股卡里的跨区指引必须改成「下方」');
+  assert.ok(!advice.includes('已在上方「期权研究与历史建议」卡片里逐条展开'), '不能留下指向错误方向的旧文案');
 
   // 三块内容都还在（顺序调整不能丢内容）。
   assert.ok(advice.includes('<IpoDetailDialog'), '打新登记浮窗必须保留');

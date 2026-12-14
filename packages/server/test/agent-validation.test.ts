@@ -439,3 +439,17 @@ test('save_asset_analysis / upsert_watch_item：质量分越界直接拒绝（�
     closeAndRemove(repo, dir);
   }
 });
+
+test('建议风控：同批合计不可透支、无仓不能卖、股票更新不能使期权过期', async () => {
+  const { repo, dir } = tempRepo();
+  setToolInterceptor(null);
+  try {
+    repo.createAdvice({ id: 'opt', batchId: 'option', assetId: null, watchItemId: null, assetName: 'SIM', targetShares: 100, targetPrice: 1, currency: 'USD', reason: 'test', confidence: 0.5, createdAt: new Date().toISOString(), code: 'SIM', type: 'stock', market: 'US', action: 'sell', instrument: 'option', status: 'pending' });
+    const input = { code: '600001', market: 'CN', type: 'stock', assetName: 'test', targetShares: 100, targetPrice: 30, reason: 'test', action: 'buy' };
+    assert.equal((await callTool(repo, 'create_advice', input)).ok, true);
+    assert.equal((await callTool(repo, 'create_advice', { ...input, code: '600002' })).code, 'budget_exceeded');
+    assert.equal((await callTool(repo, 'create_advice', { ...input, action: 'sell' })).code, 'insufficient_shares');
+    assert.equal(repo.getAdvice('opt')?.status, 'pending');
+    assert.equal(repo.listAdvice().length, 2);
+  } finally { closeAndRemove(repo, dir); }
+});

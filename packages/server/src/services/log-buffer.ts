@@ -108,12 +108,12 @@ export type LogStream = Writable & {
  * pino destination that mirrors every line to stdout (so `docker logs` keeps
  * working) **and** into the ring buffer.
  */
-export function createLogStream(): LogStream {
+export function createLogStream(output: Pick<NodeJS.WriteStream, 'write'> = process.stdout): LogStream {
   const stream = new Writable({
     write(chunk: Buffer | string, _encoding, callback) {
       const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
       pushLogChunk(text);
-      process.stdout.write(text);
+      output.write(text);
       callback();
     },
   }) as LogStream;

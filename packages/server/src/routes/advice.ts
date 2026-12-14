@@ -24,6 +24,9 @@ import { getRepo } from '../registry.js';
 import type { AdviceRow, TxRow } from '../types/models.js';
 import type { LoggerLike } from '../types/agent.js';
 import { localDate, localMonth, nowIso, parseOrThrow, tradeDateSchema } from '../db/util.js';
+import { executeTool } from '../agent/tools.js';
+import { riskReplay } from '../services/risk-replay.js';
+import { paperDashboard, refreshPaper, reviewCandidate } from '../services/paper.js';
 import { readAdviceOutcomes, trackAdviceOutcomes } from '../services/advice-outcomes.js';
 import {
   computeBudgetStatus,
@@ -38,6 +41,15 @@ import {
 const listQuerySchema = z.object({
   status: z.enum(['pending', 'confirmed', 'rejected', 'expired']).optional(),
 });
+
+const replaySchema = z.object({
+  market: z.enum(['CN', 'HK', 'US']),
+  type: z.enum(['stock', 'etf']),
+  code: z.string().trim().min(1).max(16).toUpperCase(),
+  capital: z.number().finite().positive().max(1e10),
+  feeBps: z.number().finite().min(0).max(200),
+}).strict().refine(q => ({ CN: /^\d{6}$/, HK: /^\d{1,5}$/, US: /^[A-Z][A-Z0-9.-]{0,14}$/ })[q.market].test(q.code),
+  { message: '请输入与市场匹配的证券代码', path: ['code'] });
 
 const confirmSchema = z.object({
   shares: z.number().positive('份额需大于 0'),
@@ -81,6 +93,33 @@ function toAdviceItemWithHolding(row: AdviceRow, cache?: Map<string, AdviceHoldi
 
 export async function registerAdviceRoutes(app: FastifyInstance): Promise<void> {
   const logger = app.log as unknown as LoggerLike;
+
+  app.post('/api/advice/paper/replay', async request =>
+    riskReplay(parseOrThrow(replaySchema, request.body, '历史验证参数')));
+
+  app.get('/api/advice/paper', async () => {
+    const repo = getRepo();
+    return paperDashboard(repo);
+  });
+  app.post('/api/advice/paper/refresh', async () => {
+    const repo = getRepo();
+    return refreshPaper(repo, repo.getSettings().persona);
+  });
+
+  app.post('/api/advice/paper/:id/review', async (request) => {
+    const { id } = request.params as { id: string };
+    const repo = getRepo();
+    const order = reviewCandidate(repo, id);
+    if (!order) throw conflict('未达到复核条件、行情过旧、该单不是今日新单或已提交');
+    const result = await executeTool('create_advice', JSON.stringify({
+      code: order.code, assetName: order.name, market: order.market, type: order.type, action: order.action,
+      targetPrice: order.limit, targetShares: order.shares, reviewId: id,
+      reason: `${order.reason}\n反方证据：${order.counterEvidence}\n失效条件：${order.invalidation}`,
+    }), { runId: order.runId, kind: 'custom', repo, logger, sink: () => {}, allowWrites: new Set(['advice']),
+      target: null, batchId: `review:${id}` });
+    if (!result.ok && !result.content.includes('pending_approval')) throw conflict(result.summary);
+    return { message: result.summary };
+  });
 
   app.get('/api/budget', async () => budgetStatus());
 

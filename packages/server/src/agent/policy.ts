@@ -106,13 +106,15 @@ function beforeCall(
   }
 
   if (risk === 'write' && policy.requireWriteApproval === true && !inApprovalBypass()) {
-    const summary = describeWrite(name, args);
+    const summary = ctx.paper && name === 'create_advice' ? `模拟单 · ${describeWrite(name, args)}` : describeWrite(name, args);
     const row: PendingWriteRow = {
       id: randomUUID(),
       runId: ctx.runId,
       sessionId: ctx.sessionId ?? null,
       tool: name,
-      args: stringify(args),
+      args: stringify(ctx.paper && (name === 'create_advice' || name === 'create_option_advice')
+        ? { ...args, paperPersona: ctx.paper.persona, paperQuote: ctx.quotes?.get(
+            `${args.market}:${args.type}:${String(args.code).trim().toUpperCase()}`) } : args),
       summary,
       risk,
       status: 'pending',

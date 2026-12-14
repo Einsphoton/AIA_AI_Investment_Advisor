@@ -2204,3 +2204,126 @@ export interface ListResponse<T> {
 export interface WatchlistListResponse extends ListResponse<WatchItem> {
   counts: { active: number; retired: number };
 }
+
+/** Forward-only paper ledger. No asset/transaction IDs: it cannot be confirmed as a trade. */
+export interface PaperOrder {
+  id: string;
+  runId: string;
+  code: string;
+  name: string;
+  market: Market;
+  type: 'stock' | 'etf';
+  action: AdviceAction;
+  shares: number;
+  limit: number;
+  reason: string;
+  submitted: string;
+  /** Optional for pre-research ledgers. Required before manual review. */
+  counterEvidence?: string;
+  invalidation?: string;
+  quote: { price: number; source: string; asOf: string };
+  status: 'pending' | 'filled' | 'expired';
+  filledAt?: string;
+  price?: number;
+  fee?: number;
+}
+export interface RiskLimits {
+  singlePct: number;
+  investedPct: number;
+  drawdownPct: number;
+  volatilityPct: number;
+}
+
+/** Percentages are percentage points. Ratios are dimensionless, null when unidentified. */
+export interface RiskPerformance {
+  samples: number;
+  volatilityPct: number | null;
+  trackingErrorPct: number | null;
+  sharpe: number | null;
+  sortino: number | null;
+  informationRatio: number | null;
+  maxDrawdownPct: number | null;
+  currentDrawdownPct: number | null;
+}
+
+export interface PositionCorrelation {
+  codes: [string, string];
+  value: number;
+  samples: number;
+  asOf: string;
+}
+
+export interface PaperRisk {
+  investedPct: number | null;
+  committedPct: number | null;
+  largest: { code: string; weightPct: number } | null;
+  correlation: PositionCorrelation | null;
+  buyBlock: string | null;
+  reviewBlocks: string[];
+  fills: number;
+  fees: number;
+  turnoverPct: number | null;
+  performance: RiskPerformance;
+}
+
+export interface PaperAccount {
+  /** Derived only from daily prices fetched for marking positions, not model responses. */
+  correlation?: PositionCorrelation | null;
+  market: Market;
+  initial: number;
+  cash: number;
+  positions: Array<{ code: string; type: 'stock' | 'etf'; shares: number; price: number }>;
+  history: Array<{ date: string; equity: number; benchmark: number }>;
+}
+export interface PaperBook {
+  persona: Persona;
+  accounts: PaperAccount[];
+  orders: PaperOrder[];
+}
+export interface PaperReport extends PaperBook {
+  limits: RiskLimits;
+  reviewableIds: string[];
+  objective: string;
+  horizon: string;
+  sessions: number;
+  warnings: string[];
+  evaluation: Array<{
+    market: Market; currency: string; available: number; benchmark: string;
+    observed: number; returnPct: number | null; excessPct: number | null; drawdownPct: number | null;
+    reviewable: boolean;
+    risk: PaperRisk;
+  }>;
+}
+
+/** Research-only historical replay. It cannot create a simulated or real order. */
+export interface RiskReplayInput {
+  market: Market;
+  code: string;
+  type: 'stock' | 'etf';
+  capital: number;
+  feeBps: number;
+}
+export interface RiskReplayRow {
+  persona: Persona;
+  trades: number;
+  fees: number;
+  returnPct: number;
+  holdoutPct: number;
+  passivePct: number;
+  rollingWins: number;
+  rollingWindows: number;
+  performance: RiskPerformance;
+}
+export interface RiskReplay {
+  input: RiskReplayInput;
+  benchmark: string;
+  sources: string[];
+  warnings: string[];
+  start: string;
+  end: string;
+  holdoutStart: string;
+  benchmarkPct: number;
+  benchmarkHoldoutPct: number;
+  underlyingPct: number;
+  rows: RiskReplayRow[];
+}

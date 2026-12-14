@@ -131,6 +131,9 @@ export function computeOutcome(input: OutcomeInput): OutcomeComputation | null {
   if (start < 0) return null;
 
   const baseline = points[start]!;
+  // Freeze on the first available close at/after maturity, not the refresh date.
+  const maturity = points.findIndex((p, i) => i > start && daysBetween(baseline.date, p.date) >= windowDays);
+  if (maturity >= 0) points.length = maturity + 1;
   const last = points[points.length - 1]!;
   const direction = input.action === 'sell' ? -1 : 1;
 
@@ -148,19 +151,20 @@ export function computeOutcome(input: OutcomeInput): OutcomeComputation | null {
 
   const warnings: string[] = [];
   const benchmark = usable(input.benchmarkPoints).sort(byDate);
-  const benchStart = benchmark.length > 0 ? anchorIndex(benchmark, advisedDay) : -1;
+  const benchStart = benchmark.find(p => p.date === baseline.date);
+  const benchEnd = benchmark.find(p => p.date === last.date);
   let benchmarkBase = 0;
   let benchmarkChangePct = 0;
   let benchmarkAvailable = false;
-  if (benchStart >= 0) {
-    benchmarkBase = benchmark[benchStart]!.close;
-    benchmarkChangePct = pct(benchmarkBase, benchmark[benchmark.length - 1]!.close);
+  if (benchStart && benchEnd) {
+    benchmarkBase = benchStart.close;
+    benchmarkChangePct = pct(benchmarkBase, benchEnd.close);
     benchmarkAvailable = true;
   } else {
     warnings.push('基准序列不可用：无法计算超额收益（仅显示绝对涨跌）');
   }
 
-  const excessPct = benchmarkAvailable ? round(adviceReturnPct - benchmarkChangePct) : 0;
+  const excessPct = benchmarkAvailable ? round(direction * (priceChangePct - benchmarkChangePct)) || 0 : 0;
   const samples = points.length - start;
   const daysTracked = daysBetween(baseline.date, last.date);
 
@@ -276,7 +280,8 @@ export function toAdviceOutcome(row: AdviceOutcomeRow): AdviceOutcome {
     benchmarkName: row.benchmarkName,
     benchmarkBase: row.benchmarkBase,
     benchmarkChangePct: row.benchmarkChangePct,
-    excessPct: row.excessPct,
+    // Also correct previously frozen sell rows without mutating historical prices.
+    excessPct: row.benchmarkCode ? round((row.action === 'sell' ? -1 : 1) * (row.priceChangePct - row.benchmarkChangePct)) || 0 : 0,
     maxReturnPct: row.maxReturnPct,
     minReturnPct: row.minReturnPct,
     samples: row.samples,
@@ -320,7 +325,7 @@ export async function trackAdviceOutcomes(deps: OutcomeTrackingDeps): Promise<Ou
   const { repo, logger } = deps;
   const ranAt = new Date().toISOString();
   const warnings: string[] = [];
-  const cutoff = new Date(Date.now() - OUTCOME_WINDOW_DAYS * 86_400_000).toISOString();
+  const cutoff = new Date(Date.now() - (OUTCOME_WINDOW_DAYS + 30) * 86_400_000).toISOString();
 
   const advice = repo
     .listAdvice({ limit: MAX_TRACKED_ADVICE })
@@ -348,6 +353,16 @@ export async function trackAdviceOutcomes(deps: OutcomeTrackingDeps): Promise<Ou
   }
 
   // Benchmark series are shared across all advices of a market **and range**.
+  // Single-flight for identical symbol/range requests (including concurrent benchmark requests).
+  const requests = new Map<string, ReturnType<typeof ds.getSeries>>();
+  const fetchSeries = (input: Parameters<typeof ds.getSeries>[0]) => {
+    const key = JSON.stringify([input.market, input.type, input.code, input.range, input.interval]);
+    const cached = requests.get(key);
+    if (cached) return cached;
+    const response = ds.getSeries(input);
+    requests.set(key, response);
+    return response;
+  };
   const benchmarkCache = new Map<string, SeriesPoint[]>();
   const benchmarkFor = async (market: Market, ageDays: number): Promise<{ points: SeriesPoint[]; warning?: string }> => {
     const range = rangeForAge(ageDays);
@@ -356,7 +371,7 @@ export async function trackAdviceOutcomes(deps: OutcomeTrackingDeps): Promise<Ou
     if (cached) return { points: cached };
     const spec = OUTCOME_BENCHMARKS[market];
     try {
-      const series = await ds.getSeries({ code: spec.code, market, type: spec.type, range, interval: 'day' });
+      const series = await fetchSeries({ code: spec.code, market, type: spec.type, range, interval: 'day' });
       const points = series?.value.points ?? [];
       benchmarkCache.set(cacheKey, points);
       if (points.length === 0) {
@@ -386,7 +401,7 @@ export async function trackAdviceOutcomes(deps: OutcomeTrackingDeps): Promise<Ou
     let points: SeriesPoint[] = [];
     let seriesWarning: string | undefined;
     try {
-      const series = await ds.getSeries({
+      const series = await fetchSeries({
         code: row.code,
         market: row.market,
         type: row.type,

@@ -130,15 +130,21 @@ export async function collectInstrumentData(
 ): Promise<{ data: Record<string, unknown>; warnings: string[] }> {
   const { code, market, type, name } = asset;
   const warnings: string[] = [];
+  // One failing provider must not discard the six other successful reads.
+  const partial = async <T>(name: string, task: Promise<T>): Promise<T | null> => {
+    try { return await task; } catch (error) {
+      warnings.push(`${name}不可用：${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+  };
   const [quote, series, fundamentals, financials, dividends, news, fund] = await Promise.all([
-    ds.getQuote({ code, market, type }),
-    ds.getSeries({ code, market, type, range: '1y', interval: 'day' }),
-    type === 'fund' ? Promise.resolve(null) : ds.getFundamentals({ code, market, type, name }),
-    // 财报三表（多期）：ETF/基金没有财报，registry 直接返回 null。
-    type === 'fund' ? Promise.resolve(null) : ds.getFinancials({ code, market, type, name, periods: FINANCIAL_PERIODS }),
-    ds.getDividends({ code, market, type }),
-    ds.getNews(`${name} ${code}`, 3),
-    type === 'fund' ? fundInfo(code) : Promise.resolve(null),
+    partial('报价', ds.getQuote({ code, market, type })),
+    partial('历史序列', ds.getSeries({ code, market, type, range: '1y', interval: 'day' })),
+    type === 'fund' ? null : partial('估值', ds.getFundamentals({ code, market, type, name })),
+    type !== 'stock' ? null : partial('财报', ds.getFinancials({ code, market, type, name, periods: FINANCIAL_PERIODS })),
+    partial('分红', ds.getDividends({ code, market, type })),
+    partial('资讯', ds.getNews(`${name} ${code}`, 3)),
+    type === 'fund' ? partial('基金信息', fundInfo(code)) : null,
   ]);
 
   const data: Record<string, unknown> = {};
@@ -182,7 +188,7 @@ export async function collectInstrumentData(
   if (financials) {
     data.financials = compactFinancials(financials.value, FINANCIAL_PERIODS);
     warnings.push(...financials.warnings);
-  } else if (type !== 'fund') {
+  } else if (type === 'stock') {
     warnings.push('财报三表不可用（上游未返回该标的的财务报表）');
   }
   if (fund) {
@@ -201,12 +207,12 @@ export async function collectInstrumentData(
       topHoldings: fund.holdings.slice(0, 10),
     };
   }
-  if (dividends.value.length > 0) data.dividends = dividends.value.slice(0, 6);
-  if (dividends.warnings.length > 0) warnings.push(...dividends.warnings);
-  if (news.value.length > 0) {
+  if (dividends && dividends.value.length > 0) data.dividends = dividends.value.slice(0, 6);
+  if (dividends && dividends.warnings.length > 0) warnings.push(...dividends.warnings);
+  if (news && news.value.length > 0) {
     data.news = news.value.map((item) => ({ title: item.title, source: item.source, publishedAt: item.publishedAt }));
   }
-  warnings.push(...news.warnings);
+  if (news) warnings.push(...news.warnings);
 
   return { data, warnings: [...new Set(warnings)] };
 }
@@ -269,6 +275,7 @@ function fitGoalPayload(payload: {
 
 /** Runs the 资产分析 pipeline (writes `assets.ai_summary` + dashboard briefing). */
 export async function runAssetAnalysis(context: PipelineContext): Promise<AgentRun> {
+  const preparationStartedAt = Date.now();
   const { repo, agent, logger, sink } = context;
   const assets = repo.listAssets();
   const transactions = repo.listTransactions();
@@ -360,6 +367,7 @@ export async function runAssetAnalysis(context: PipelineContext): Promise<AgentR
     .join('\n');
 
   const run = await agent.run({
+    preparationStartedAt,
     kind: 'asset-analysis',
     title: 'AI 资产分析',
     goal,
@@ -453,6 +461,7 @@ export function trimForPrompt(text: string, maxChars: number): string {
 
 /** Runs the 标的分析 pipeline (search → screen → deep-dive → upsert → 淘汰复核). */
 export async function runWatchlistAnalysis(context: PipelineContext): Promise<AgentRun> {
+  const preparationStartedAt = Date.now();
   const { repo, agent, logger, sink } = context;
   const settings = safeSettings(repo);
   const persona = PERSONA_MAP[settings.persona];
@@ -521,6 +530,7 @@ export async function runWatchlistAnalysis(context: PipelineContext): Promise<Ag
   ].join('\n');
 
   const run = await agent.run({
+    preparationStartedAt,
     kind: 'watchlist-analysis',
     title: 'AI 标的分析',
     goal,
@@ -530,6 +540,7 @@ export async function runWatchlistAnalysis(context: PipelineContext): Promise<Ag
   });
   logger.info(`watchlist analysis run ${run.id} finished (${run.status}) after ${run.turns} turns`);
 
+  if (run.status !== 'done') return run;
   // 模型只负责「判断」，清理由代码按规则执行（不交给模型自己删）。
   try {
     const swept = await sweepRetiredWatchItems(context, run.id);
@@ -556,6 +567,7 @@ export async function runWatchlistAnalysis(context: PipelineContext): Promise<Ag
  * 只分析**还能行动**的标的（招股中 / 待申购 / 待上市）；已上市的留给页面复盘，不占轮次。
  */
 export async function runIpoAnalysis(context: PipelineContext): Promise<AgentRun> {
+  const preparationStartedAt = Date.now();
   const { repo, agent, logger, sink } = context;
 
   // 1) 先刷新发行信息：没有这一步，模型看到的可能是几天前（甚至空库）的数据。
@@ -581,6 +593,7 @@ export async function runIpoAnalysis(context: PipelineContext): Promise<AgentRun
   if (selected.length === 0) {
     // 空集不是错误：把「没有可打新标的」作为结论落一次 run，用户能在历史里看到原因。
     const run = await agent.run({
+      preparationStartedAt,
       kind: 'ipo-analysis',
       title: 'AI 打新分析',
       goal: [
@@ -674,6 +687,7 @@ export async function runIpoAnalysis(context: PipelineContext): Promise<AgentRun
     .join('\n');
 
   const run = await agent.run({
+    preparationStartedAt,
     kind: 'ipo-analysis',
     title: 'AI 打新分析',
     goal,
@@ -814,17 +828,15 @@ export function optionAdviceGoal(input: {
     '要求：',
     '1) 下面的期权链预取只是**候选**：写建议前用 list_option_chain 核对你选中的合约（报价、乘数、到期日、delta、未平仓），或用 screen_option_candidates 重新筛选；不要引用预取里没有的合约。',
     '2) 优先级：① 先用「我的持股」做覆盖式卖 Call 安全收权利金（被行权即按行权价交股）；② 用「期权可用现金」做现金担保卖 Put 收权利金，只在标的确实划算时才接受被行权（按行权价收股）。',
-    '3) **服务端 screen_option_candidates 的门槛（剩余期限、|delta|、未平仓、价差、最低年化、最低权利金）就是「安全收权利金」的执行标准**：通过门槛的候选即满足安全要求。',
-    '   投资性格里的估值门槛（例如价值型的「安全边际 > 20%」）是**买正股**的判断标准，**不得用来否决卖 Put**；卖 Put 的「划算」只决定**选哪一档行权价**：愿意按该价接股就选安全垫较小、年化更高的档位；不愿意接股就选行权价更低（安全垫更大）的档位。',
-    '4) **只要有候选通过服务端门槛，就必须至少写入 1 条建议**（把接股成本、最坏情形、失效条件写进 reason）。只有下列情形才允许不写并逐一说明：全部候选被硬规则拒绝（担保不足 / 无可用到期日 / 价差过宽 / IV 过低）、期权链取不到（数据缺失）、或该市场的可用现金为 0。',
-    '   「每张权利金绝对金额小」**不构成**不写的理由：张数可以按下面第 5 条放大，收入与张数成正比；放弃时必须在总结里给出你放弃的具体门槛与数字。',
-    '5) **张数按担保物给足，不要默认只卖 1 张**：工具会返回每个候选的 `maxContracts`（服务端已按合约乘数算好：卖 Put = 可用现金 ÷ (行权价 × 乘数)，卖 Call = 持股数 ÷ 乘数），直接引用这个数字并据此决定张数，不要自己算、也不要超过它。',
+    '3) 通过筛选只是候选，不代表安全或适合。按投资性格、接股后集中度和最坏情景独立评估。',
+    '4) 允许零建议；证据不足或性格不匹配时明确说明不参与的原因。',
+    '5) maxContracts 仅是担保上限，不是目标张数。严禁默认用满额度。',
     '6) 覆盖式卖 Call 的 乘数 × 张数 不得超过该标的持股数；现金担保卖 Put 的 行权价 × 乘数 × 张数 不得超过该市场可用现金。系统会机械校验并直接拒绝，报错请按返回的最大张数改正。',
-    '7) 每条建议必须调用 create_option_advice 写入（code / market / strategy / optionType / optionCode / strike / expiry / contracts / premium / reason / acceptAssignment / collateralNote）。一条一条写，不要攒到最后（轮次有限）。',
+    '7) 仅在需要验证研究方案时调用 create_option_advice 计算（code / market / strategy / optionType / optionCode / strike / expiry / contracts / premium / reason / acceptAssignment / collateralNote）。不写入真实建议。',
     '8) reason 必须覆盖：趋势与波动率、财报与估值、事件风险（财报日/分红除权/拆股）、流动性与价差、被行权概率与安全垫、最坏情形（被行权后的持仓/现金变化，以及相对于直接持股的少赚/多亏）。所有数字引用工具返回；缺数据写「数据缺失：<指标>——<原因>」。',
     '9) 数据口径（source / asOf / delayed / warnings）必须写进建议：延迟行情、港股每日收市口径、上游缺少 IV/delta 都要说明，不得把「没有数据」当成「没有风险」。',
     '10) 数据缺失时不要编合约：没有可用候选就说明「本次没有符合安全收权利金条件的合约」及原因（IV 太低、价差太宽、担保不足、没有可用到期日）。',
-    '11) 最后给一段总结：本次写入的建议清单（标的/策略/合约/张数/权利金/年化收益）、未做的标的原因、每条结论的失效条件。',
+    '11) 最后给一段总结：本次研究的候选清单（标的/策略/合约/张数/权利金/年化收益）、未做的标的原因、每条结论的失效条件。',
     '以下是期权链预取数据 JSON（数据源见每个标的的「数据口径」，延迟/口径必须原样引用）：',
     payloadJson,
     `宏观数据（已预取，直接引用，不必再调 get_macro）：${macroJson}`,
@@ -833,7 +845,7 @@ export function optionAdviceGoal(input: {
 }
 
 /**
- * Runs the 期权卖权分析 pipeline（ARCHITECTURE.md §4.3-4），产出待确认的卖权建议。
+ * Runs the 期权卖权分析 pipeline（ARCHITECTURE.md §4.3-4），仅产出研究方案。
  *
  * 为什么是独立阶段：卖权建议的约束（持股覆盖 / 现金担保）与股票建议的预算约束
  * 完全不同，混在一个 run 里会让模型把两套额度算错；且期权链抓取很重（港股每日
@@ -844,6 +856,7 @@ export function optionAdviceGoal(input: {
  * 有哪些值得看的合约，最终写回前必须自己核对工具返回。
  */
 export async function runOptionAdvice(context: PipelineContext): Promise<AgentRun> {
+  const preparationStartedAt = Date.now();
   const { repo, agent, logger, sink } = context;
   const settings = safeSettings(repo);
   const transactions = repo.listTransactions();
@@ -878,6 +891,7 @@ export async function runOptionAdvice(context: PipelineContext): Promise<AgentRu
   if (!scope.hasCollateral) {
     // 空集不是错误：既没有持股也没有现金，就没有任何担保物，落一条 run 说明原因，用户能在历史里看到。
     const run = await agent.run({
+      preparationStartedAt,
       kind: 'option-advice',
       title: 'AI 期权卖权建议',
       goal: [
@@ -979,6 +993,7 @@ export async function runOptionAdvice(context: PipelineContext): Promise<AgentRu
   });
 
   const run = await agent.run({
+    preparationStartedAt,
     kind: 'option-advice',
     title: 'AI 期权卖权建议',
     goal,

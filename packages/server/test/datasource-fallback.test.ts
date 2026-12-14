@@ -350,3 +350,10 @@ test('回归：macroBundle 有兜底时不再报「快照不可用」；社融�
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test('沪深 300 基准必须解析为上海指数，不能尝试同代码深市股票', () => {
+  assert.deepEqual(emSecidCandidates('CN', '000300'), ['1.000300']);
+  assert.equal(tencentSymbol('CN', '000300'), 'sh000300');
+  assert.equal(tencentSymbol('CN', '000001'), 'sz000001');
+});

@@ -26,6 +26,7 @@ import type { AgentRun, PendingWriteStatus, ToolRisk } from '@aia/shared';
 import { createRepo } from '../src/db/repo.js';
 import { AppError } from '../src/errors.js';
 import { setServices } from '../src/registry.js';
+import { registerAdviceRoutes } from '../src/routes/advice.js';
 import { registerApprovalRoutes } from '../src/routes/approval.js';
 import { registerRunRoutes } from '../src/routes/runs.js';
 import { registerSettingsRoutes } from '../src/routes/settings.js';
@@ -92,6 +93,7 @@ async function build(): Promise<FastifyInstance> {
   });
   await registerSettingsRoutes(app);
   await registerApprovalRoutes(app);
+  await registerAdviceRoutes(app);
   await registerRunRoutes(app);
   await app.ready();
   return app;
@@ -541,4 +543,118 @@ test('resume 遇流水线锁被占：立刻 error + run-finished(error) + done�
     await holding;
   }
   assert.equal(isPipelineRunning(), false);
+});
+
+test('模拟审批：失败运行拒绝提交，正常运行只进入模拟账户且不允许重复审批', async () => {
+  const app = await testApp();
+  const { readBook } = await import('../src/services/paper.js');
+  const persona = repo.getSettings().persona;
+  const previous = readBook(repo, persona).orders.length;
+  const now = new Date().toISOString();
+  const args = { code: '600009', market: 'CN', type: 'stock', action: 'buy', targetShares: 100,
+    targetPrice: 5, reason: '测试审批', paperPersona: persona,
+    paperQuote: { code: '600009', market: 'CN', name: '模拟样本', price: 5, source: 'eastmoney', updatedAt: now } };
+  for (const status of ['error', 'done'] as const) {
+    const runId = randomUUID();
+    repo.createRun({ id: runId, kind: 'advice', status, target: null, title: '模拟', startedAt: now });
+    const id = seedPending({ tool: 'create_advice', args, runId });
+    const approve = () => app.inject({ method: 'POST', url: `/api/agent/pending/${id}/approve` });
+    const res = await approve();
+    assert.equal(res.statusCode, status === 'done' ? 200 : 409, res.body);
+    assert.equal(readBook(repo, persona).orders.length, previous + Number(status === 'done'));
+    assert.equal((await approve()).statusCode, 409);
+  }
+  assert.equal(repo.listAdvice().some(a => a.code === args.code), false);
+});
+
+test('模拟单人工复核：未达标拒绝，达标后只生成一条待确认建议，不自动记账', async () => {
+  const app = await testApp();
+  const { readBook, marketDay } = await import('../src/services/paper.js');
+  const settings = repo.getSettings();
+  const persona = 'shortterm';
+  repo.saveSettings({ persona, toolPolicy: { deny: [], requireWriteApproval: false } });
+  installToolInterceptor({ getRepo: () => repo, logger: silentLogger });
+  const now = new Date();
+  const today = marketDay('CN', now);
+  const book = readBook(repo, persona);
+  const id = randomUUID();
+  const url = `/api/advice/paper/${id}/review`;
+  const post = () => app.inject({ method: 'POST', url });
+  const account = book.accounts.find(a => a.market === 'CN')!;
+  const before = repo.listTransactions().length;
+  book.orders.push({ id, runId: 'manual-test', code: '600010', name: '模拟测试', market: 'CN', type: 'stock',
+    action: 'buy', limit: 5, shares: 100, reason: '测试', counterEvidence: '需求下行', invalidation: '下一季收入下降时复查', submitted: today, status: 'pending',
+    quote: { price: 5, source: 'eastmoney', asOf: now.toISOString() } });
+  try {
+    repo.setKv(`paper.v1.${persona}`, JSON.stringify(book));
+    assert.equal((await post()).statusCode, 409);
+    account.history = Array.from({ length: 21 }, (_, i) => ({
+      date: new Date(Date.parse(today) - (21 - i) * 86400000).toISOString().slice(0, 10),
+      equity: account.initial + 10 * i, benchmark: 100,
+    }));
+    repo.setKv(`paper.v1.${persona}`, JSON.stringify(book));
+    assert.equal((await post()).statusCode, 409, '只靠无成交的净值曲线不允许复核');
+    book.orders.push({ ...book.orders[0]!, id: randomUUID(), code: '600011', submitted: account.history[0]!.date,
+      status: 'filled', price: 5, fee: 0.5, filledAt: account.history[1]!.date });
+    repo.setKv(`paper.v1.${persona}`, JSON.stringify(book));
+    const read = async () => json(await app.inject({ method: 'GET', url: '/api/advice/paper' }));
+    assert.deepEqual((await read()).reviewableIds, [id]);
+    const response = await post();
+    assert.equal(response.statusCode, 200, response.body);
+    assert.deepEqual((await read()).reviewableIds, []);
+    assert.equal((await post()).statusCode, 409);
+    const advice = repo.listAdvice({ batchId: `review:${id}` });
+    assert.equal(advice.length, 1);
+    assert.equal(advice[0]?.status, 'pending');
+    assert.match(advice[0]!.reason, /反方证据：需求下行/);
+    assert.equal(repo.listTransactions().length, before);
+  } finally {
+    repo.saveSettings({ persona: settings.persona, toolPolicy: settings.toolPolicy });
+  }
+});
+
+test('历史验证 API：非法代码、负资金及非股票/ETF 在取数前被拒绝', async () => {
+  const app = await testApp();
+  const input = { market:'CN', code:'600001', type:'stock', capital:10000, feeBps:10 };
+  for (const patch of [{ code:'TEST' }, { capital:-1 }, { feeBps:201 }, { type:'fund' }]) {
+    const res = await app.inject({ method: 'POST', url:'/api/advice/paper/replay', payload:{ ...input, ...patch } });
+    assert.equal(res.statusCode, 400, res.body);
+  }
+});
+
+test('审批模式：只有带反证及失效条件的当日模拟单可申请，待审批期间不能重复提请', async () => {
+  const app = await testApp();
+  const { marketDay, readBook } = await import('../src/services/paper.js');
+  const prev = repo.getSettings(), persona = 'shortterm';
+  const prior = repo.getKv(`paper.v1.${persona}`);
+  const now = new Date(), today = marketDay('CN', now);
+  const id = randomUUID(), runId = randomUUID();
+  repo.saveSettings({ persona, toolPolicy: { deny: [], requireWriteApproval:true } });
+  installToolInterceptor({ getRepo: () => repo, logger: silentLogger });
+  try {
+    const book = readBook(repo, persona), a = book.accounts[0]!;
+    a.history = Array.from({length:21}, (_,i) => ({ date:new Date(Date.parse(today)-(21-i)*86400000).toISOString().slice(0,10),
+      equity:a.initial+i*2, benchmark:100 }));
+    const candidate = { id, runId, name:'复核', code:'600014', market:'CN' as const, type:'stock' as const, action:'buy' as const,
+      limit:3, shares:100, reason:'研究', submitted:today, status:'pending' as const, quote:{price:3,source:'test',asOf:now.toISOString()} };
+    book.orders = [{ ...candidate, id:'fill', code:'600015', submitted:a.history[0].date, status:'filled', price:3,
+      fee:0.3, filledAt:a.history[1].date }, candidate];
+    const post = () => app.inject({ method:'POST', url:`/api/advice/paper/${id}/review` });
+    repo.setKv(`paper.v1.${persona}`, JSON.stringify(book));
+    assert.equal((await post()).statusCode, 409);
+    book.orders[1].counterEvidence = '盈利下滑';
+    book.orders[1].invalidation = '下一季收入不及预期时复查';
+    repo.setKv(`paper.v1.${persona}`, JSON.stringify(book));
+    assert.equal((await post()).statusCode, 200);
+    assert.equal((await post()).statusCode, 409);
+    const pending = repo.listPendingWritesByRun(runId);
+    assert.equal(pending.length, 1);
+    assert.equal(repo.listAdvice({batchId:`review:${id}`}).length, 0);
+    const accepted = await app.inject({ method:'POST', url:`/api/agent/pending/${pending[0].id}/approve` });
+    assert.equal(accepted.statusCode, 200, accepted.body);
+    assert.equal(repo.listAdvice({batchId:`review:${id}`}).length, 1);
+  } finally {
+    repo.saveSettings({ persona:prev.persona, toolPolicy:prev.toolPolicy });
+    repo.setKv(`paper.v1.${persona}`, prior ?? '');
+  }
 });

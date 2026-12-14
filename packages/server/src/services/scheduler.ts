@@ -322,8 +322,14 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       const lastError = error.failedRuns
         .map((run) => `${run.title || run.kind}：${run.error ?? '未知错误'}`)
         .join('；');
+      // Reuse interrupted-pipeline recovery. Only retry failed research and the withheld
+      // decision, never already successful stages. A permanent failure blocks that decision.
+      const pendingKinds = new Set(error.failedRuns.map(run => run.kind));
+      const followDecision = error.plan.advice && !pendingKinds.has('advice') && retryable.length === verdicts.length;
       const job: RetryJob = {
         ...base,
+        ...(followDecision ? { followUpFlags: skipFlagsFor(flags,
+          kindsForFlags(flags).filter(kind => kind !== 'advice' && !pendingKinds.has(kind))) } : {}),
         kind: 'resume',
         attempt: 1,
         nextAttemptAt: now() + retryDelayMs(1, random),
@@ -361,7 +367,8 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   }
 
   /** 成功结束一次自动续跑：清状态、给原失败 run 打标记、更新 lastRunAt、通知界面。 */
-  function finishRetrySuccess(job: RetryJob, runs: AgentRun[], resumed: ResumedRun[]): void {    setRetryJob(null);
+  function finishRetrySuccess(job: RetryJob, runs: AgentRun[], resumed: ResumedRun[]): void {
+    setRetryJob(null);
     for (const entry of resumed) markAutoResumed(repo(), entry.originalId, entry.run.id, job.attempt);
     try {
       repo().saveSettings({ lastRunAt: new Date().toISOString() });
@@ -393,6 +400,10 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       ? skipFlagsFor(job.followUpFlags, resumed.map((entry) => entry.run.kind))
       : undefined;
     const baseJob: RetryJob = followUpFlags ? { ...job, followUpFlags } : job;
+    if (followUpFlags && retryable.length > 0 && retryable.length < failures.length) {
+      giveUpRetry(job, lastError, '部分研究阶段不可恢复，停止后续模拟决策');
+      return;
+    }
 
     if (retryable.length === 0) {
       // 轨迹丢失（例如进程在写入任何消息前就退出）时 resume 永远失败 —— 改为整条重跑一次。
@@ -400,7 +411,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       if (job.kind === 'resume' && onlyNoTranscript) {
         deps.logger.warn(`scheduler: ${describeRetryJob(job)} 没有可续跑轨迹，改为整条流水线重跑`);
         scheduleNextAttempt(
-          { ...baseJob, kind: 'pipeline', flags: job.followUpFlags ?? job.flags },
+          { ...baseJob, kind: 'pipeline', flags: followUpFlags ?? job.flags },
           [],
           lastError,
           '没有可续跑的轨迹',
@@ -557,20 +568,12 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     return pipeline;
   }
 
+  let tracking: Promise<unknown> | null = null;
   async function tick(): Promise<void> {
     const due = dueTasks(armedForMs ?? now());
     const cutoff = Math.max(armedForMs ?? now(), now()) + DUE_TOLERANCE_MS;
     const retryDue = retryJob !== null && retryJob.nextAttemptAt <= cutoff;
     try {
-      // 旁路能力：先刷新「建议结果追踪」。确定性、不调用 LLM，失败也不影响流水线。
-      try {
-        await trackAdviceOutcomes({ repo: repo(), logger: deps.logger });
-      } catch (error) {
-        deps.logger.warn(
-          `scheduler: advice outcome tracking failed — ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-
       if (retryDue) {
         // 自动续跑与定时触发同刻到期：只跑续跑（它续的正是上一轮），定时任务顺延一跳，
         // 避免同一时刻跑两遍重量级分析。
@@ -615,6 +618,12 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       // 否则一次意外错误会让后续排程彻底停摆。
       deps.logger.error(`scheduler: tick failed — ${error instanceof Error ? error.message : String(error)}`);
     } finally {
+      // Never block a due job (especially a resume) on up to 200 outcome lookups.
+      if (!retryDue && due.length && !tracking) {
+        tracking = trackAdviceOutcomes({ repo: repo(), logger: deps.logger })
+          .catch(error => deps.logger.warn(`outcome tracking failed: ${String(error)}`))
+          .finally(() => { tracking = null; });
+      }
       // 无论成功、跳过还是失败都要重排这一跳到期的任务，否则它们会永远卡在过去
       // （`syncTasks` 只在保存设置时重算，而计划本身就停留在过去）。
       rearm(due);

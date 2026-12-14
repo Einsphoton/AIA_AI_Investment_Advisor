@@ -141,6 +141,7 @@ test('create_advice：标的是持仓 → 回填 assetId，来源=holding（持�
   const { repo, dir } = tempRepo();
   try {
     const assetId = seedAsset(repo, '600406');
+    repo.addTransaction({ id: 'initial', assetId, kind: 'buy', shares: 10, price: 10, fee: 0, tradeDate: '2026-01-01', note: '', source: 'manual', createdAt: new Date().toISOString() });
     seedWatch(repo, '600406');
     const outcome = await executeTool(
       'create_advice',

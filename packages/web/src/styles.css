@@ -2063,3 +2063,11 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-sp
   .crisis-measure-head .badge { font-size: 10px; }
   .crisis-history-row .row-actions { flex-wrap: wrap; }
 }
+
+/* Paper portfolio: compact metrics with an on-demand, independent historical study. */
+.paper-exposure { display: grid; gap: 7px; margin-top: 10px; }
+.paper-research { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.paper-fields { margin: 0; padding: 0; border: 0; min-width: 0; }
+.paper-inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 154px), 1fr)); gap: 12px; align-items: end; margin-top: 12px; }
+.paper-research td, .paper-research th { white-space: nowrap; }
+.paper-selected { background: rgba(212, 175, 55, 0.08); }

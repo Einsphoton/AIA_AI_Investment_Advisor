@@ -6,6 +6,7 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   MARKETS,
+  PERSONA_MAP,
   MARKET_LABELS,
   IPO_SOURCE_LABELS,
   OPTION_STRATEGY_INTENT,
@@ -29,6 +30,7 @@ import {
   safeNumber,
   todayIso,
 } from '../format';
+import { Exposure, PaperResearch } from './PaperResearch';
 import { ConfirmOptionAdviceDialog } from './ConfirmOptionAdviceDialog';
 import {
   OPTION_STRATEGY_TONE,
@@ -110,6 +112,29 @@ export function AdvicePage() {
   /** 期权建议的最终确认弹窗（与股票那份分开：写的是卖出合约而不是股票流水）。 */
   const [optionTarget, setOptionTarget] = useState<AdviceItem | null>(null);
 
+  const paper = useAsync(() => api.advice.paper(), [nonce]);
+  const [marking, setMarking] = useState(false);
+  const book = paper.data;
+  async function refreshPaper() {
+    setMarking(true);
+    try {
+      const result = await api.advice.refreshPaper();
+      if (result.warnings.length) toast.error('部分行情缺失', result.warnings.join('；'));
+      else toast.info('模拟账户已刷新', '仅使用已结束交易日的收盘价');
+      paper.reload();
+    } catch (error) { toast.error('模拟刷新失败', toApiError(error).message); }
+    finally { setMarking(false); }
+  }
+  async function reviewPaper(id: string) {
+    if (!window.confirm('已人工复核模拟表现、风险和账户条件？仅生成待确认建议，不会写入真实交易。')) return;
+    setBusyId(id);
+    try {
+      const result = await api.advice.reviewPaper(id);
+      toast.info('人工复核', result.message);
+      setNonce(n => n + 1);
+    } catch (error) { toast.error('未生成真实账户建议', toApiError(error).message); }
+    finally { setBusyId(null); }
+  }
   const list = useAsync(() => api.advice.list(status), [status, nonce]);
   const last = useAsync(() => api.advice.last(), [nonce]);
   const settings = useAsync(() => api.settings.get(), []);
@@ -189,38 +214,55 @@ export function AdvicePage() {
 
   return (
     <div className="flex" style={{ flexDirection: 'column', gap: 14 }}>
-      <Card
-        title={
-          <span className="center gap-2">
-            本月投资预算
-            {budget && <Badge>{budget.month}</Badge>}
-          </span>
-        }
-        actions={
-          <div className="toolbar">
-            {last.data ? (
-              <span className="tiny mute">
-                最近生成：{fmtDateTime(last.data.startedAt)}
-                {last.data.status === 'error' ? ' · 失败' : ''}
-              </span>
-            ) : (
-              <span className="tiny mute">尚未生成过投资建议</span>
-            )}
-            <Button variant="primary" loading={running} onClick={() => run({ path: '/advice/generate', title: 'AI 投资建议' })}>
-              AI 投资建议
-            </Button>
+      <Card title={<span className="center gap-2">模拟组合 <Badge tone="ai">{book ? PERSONA_MAP[book.persona].label : '模拟优先'}</Badge></span>}
+        actions={<div className="toolbar">
+          <Button size="sm" loading={marking} disabled={running} onClick={() => void refreshPaper()}>刷新模拟</Button>
+          <Button disabled={running || marking} onClick={() => run({ path: '/advice/generate', title: '全量研究与模拟' })}>全量研究</Button>
+          <Button variant="primary" loading={running} disabled={marking} onClick={() => run({ path: '/advice/quick', title: '快速模拟决策' })}>快速模拟决策</Button>
+        </div>}>
+        <ErrorAlert error={paper.error} onRetry={paper.reload} />
+        {book && <>
+          <div className="mb-2">{book.objective} · {book.horizon}</div>
+          <div className="stat-grid">
+            {book.evaluation.map(m => {
+              const account = book.accounts.find(a => a.market === m.market)!;
+              const lastMark = account.history.at(-1);
+              return <div key={m.market} className="stat-card">
+                <div className="stat-label">{MARKET_LABELS[m.market]} · 可用模拟资金</div>
+                <div className="stat-value mono">{fmtMoney(m.available, m.currency)}</div>
+                <div className="tiny mute">{m.reviewable ? '可人工复核' : '观察中'} · {m.observed} / {book.sessions} 个交易日</div>
+                {lastMark && <>
+                  <div className="tiny">{lastMark.date} 权益 {fmtMoney(lastMark.equity, m.currency)} · 收益 {fmtPct(m.returnPct)}</div>
+                  <div className="tiny">相对 {m.benchmark} {fmtPct(m.excessPct)} · 最大回撤 {fmtPct(m.drawdownPct, 2, false)}</div>
+                </>}
+                <div className="tiny mute">{account.positions.map(p => `${p.code} × ${p.shares}`).join(' · ') || '暂无模拟持仓'}</div>
+                <Exposure entry={m} limits={book.limits} />
+              </div>;
+            })}
           </div>
-        }
-      >
-        <div className="tiny mute mb-2">
-          点击「AI 投资建议」会先跑<strong>资产分析 → 标的分析 → 经济危机预测 → 打新分析 → 期权卖权</strong>，再汇总生成买入 / 卖出 / 期权卖权建议；
-          买入建议受下方月度预算约束，打新缴款同样占用当月资金，卖 Put 的担保现金在「设置 → 期权卖权」里填，仓位安排会参考最新一次危机评估的风险档位。
-          <br />
-          每条建议都会 <strong>结合你的持仓与「我的标的」</strong>给出，并标注来源：<Badge tone="manual">持仓</Badge> 加仓 / 减仓、
-          <Badge tone="ai">我的标的</Badge> 来自候选池、<Badge tone="warn">池外</Badge> 表示既非持仓也不在「我的标的」中
-          —— 这类建议<strong>跳过了候选池的质量分门槛</strong>，请先复核再决定是否采纳。
-        </div>
-
+          <div className="tiny mute mt-2">快速决策复用已有研究；全量研究会重做持仓、候选和风险分析。{last.data && ` 最近运行：${fmtDateTime(last.data.startedAt)}${last.data.status === 'error' ? ' · 失败' : ''}`}</div>
+          <div className="tiny mute mt-2">各性格独立，从首次提交时的月预算一次性启动，不自动充值。仅股票与 ETF；次交易日收盘满足限价才模拟成交，单边成本 0.1%。不含分红、税费、汇率及真实滑点。刷新或下次决策时结算，不连接券商。</div>
+          <div className="tiny mute mt-2">观察期满、有买入成交、收益与超额均为正且通过风险检查，才可复核当日新单。此筛选不证明策略有效，不自动转入真实账户。</div>
+          <PaperResearch book={book} />
+          {book.orders.length > 0 && <div className="table-wrap mt-2"><table className="data-table">
+            <thead><tr><th>提交日</th><th>标的</th><th>模拟操作</th><th>限价</th><th>结果</th><th>依据</th></tr></thead>
+            <tbody>{book.orders.slice(-20).reverse().map(o => {
+              const metrics = book.evaluation.find(m => m.market === o.market)!;
+              return <tr key={o.id}><td>{o.submitted}</td><td>{o.market} · {o.name} {o.code}</td>
+                <td>{o.action === 'buy' ? '买入' : '卖出'} × {o.shares}</td><td>{fmtPrice(o.limit, metrics.currency)}</td>
+                <td>{o.status === 'filled' ? `${o.filledAt} · ${fmtPrice(o.price, metrics.currency)}` : o.status === 'expired' ? '未达限价' : '待撮合'}
+                  {o.status === 'pending' && (!o.counterEvidence || !o.invalidation) && <div className="tiny mute">缺反证或失效条件，仅模拟</div>}
+                  {book.reviewableIds.includes(o.id) && <Button size="sm" loading={busyId === o.id} onClick={() => void reviewPaper(o.id)}>人工复核</Button>}</td>
+                <td><details><summary>查看</summary>{o.reason}
+                  {o.counterEvidence && <div className="tiny mt-2">反方证据：{o.counterEvidence}</div>}
+                  {o.invalidation && <div className="tiny mt-2">失效条件：{o.invalidation}</div>}
+                  <div className="tiny mute">报价 {o.quote.price} · {o.quote.source} · {fmtDateTime(o.quote.asOf)}</div></details></td>
+              </tr>;
+            })}</tbody>
+          </table></div>}
+        </>}
+      </Card>
+      <Card title={<span className="center gap-2">真实账户 · 本月投资预算 {budget && <Badge>{budget.month}</Badge>}</span>}>
         {llmMissing && (
           <div className="mb-3">
             <Alert tone="warn">
@@ -268,7 +310,7 @@ export function AdvicePage() {
       <Card
         title={
           <span className="center gap-2">
-            建议列表（{stockItems.length}）
+            真实账户建议（{stockItems.length}）
             {optionItems.length > 0 && <Badge tone="ai">期权另有 {optionItems.length} 条</Badge>}
           </span>
         }
@@ -283,14 +325,14 @@ export function AdvicePage() {
             title={status === 'pending' ? '暂无待处理建议' : status === 'confirmed' ? '暂无已确认建议' : '暂无已驳回建议'}
             hint={
               status === 'pending'
-                ? '点击上方「AI 投资建议」让 Agent 结合持仓、标的与预算生成建议。'
+                ? '模拟单不会自动出现在此处。达到观察门槛并经人工复核后，才能创建待确认的真实账户建议。'
                 : '切换上方分段控件可以看到其他状态的建议。'
             }
           />
         )}
 
         {!list.loading && items.length > 0 && stockItems.length === 0 && (
-          <div className="tiny mute">本批建议都是期权卖权，已在下方「期权卖权建议」卡片里逐条展开。</div>
+          <div className="tiny mute">本批建议都是期权卖权，已在下方「期权研究与历史建议」卡片里逐条展开。</div>
         )}
 
         {stockItems.length > 0 && (
@@ -545,7 +587,7 @@ export function AdvicePage() {
       <Card
         title={
           <span className="center gap-2">
-            期权卖权建议
+            期权研究与历史建议
             {optionItems.length > 0 && <Badge tone="ai">{optionItems.length} 条</Badge>}
             {optionPending > 0 && <Badge tone="warn">待确认 {optionPending}</Badge>}
           </span>
@@ -553,27 +595,18 @@ export function AdvicePage() {
         actions={
           <Button
             loading={running}
-            title="单独跑一次期权卖权分析：资产/标的 → 期权链 → 卖权建议"
-            onClick={() => run({ path: '/options/analyze', title: 'AI 期权卖权建议' })}
+            title="单独研究期权链与风险，不生成实盘建议"
+            onClick={() => run({ path: '/options/analyze', title: 'AI 期权研究' })}
           >
-            AI 期权卖权建议
+            AI 期权研究
           </Button>
         }
       >
         <div className="tiny mute mb-2">
-          卖期权的首要目标是<b>安全地把权利金收进来</b>，所以每张卡片都把「安不安全」摊开：行权价与现价的距离（安全垫）、
-          被行权概率、年化 / 静态收益率、流动性、担保占用，以及这组数字的来源与是否延迟。
-          <br />
-          现金担保卖 Put <b>只在标的足够划算时才做</b>：被行权就是按行权价收股，收股数量与占用现金写在卡片上。
-          点「确认」后会弹出<b>最终确认</b>弹窗（可改合约价格与合约时间）；到期自动结算的结果在「期权卖权」页跟踪。
+          期权暂未纳入模拟撮合。新分析只提供研究结果，可在运行记录中查看；下方仅保留历史建议。
         </div>
         {optionItems.length === 0 ? (
-          <div className="tiny mute">
-            本批没有期权卖权建议（期权只做港股 / 美股，A 股没有个股期权）。
-            {settings.data?.option?.runWithPipeline === false
-              ? '当前「设置 → 期权卖权」里关掉了「随 AI 投资建议一起跑」，所以流水线不会产出期权建议，可点右上角单独跑一次。'
-              : '如果持仓与「我的标的」里都没有可卖权的标的，就不会有期权建议。'}
-          </div>
+          <div className="tiny mute">当前筛选条件下没有历史期权建议。</div>
         ) : (
           <div className="flex" style={{ flexDirection: 'column', gap: 10 }}>
             {optionItems.map((item) => (
@@ -617,7 +650,7 @@ export function AdvicePage() {
         <div className="tiny mute mb-2">
           这一栏回答的是「<strong>AI 的建议到底对不对</strong>」：每条建议按 <strong>建议日之后第一个交易日收盘</strong> 建基准
           （避免用建议当日收盘造成前视偏差），与同区间基准比较，算出方向调整后的收益与超额 ——
-          <strong>卖出建议看跌幅</strong>（跌了才算方向对）。基准：A股 沪深300、港股 盈富基金（恒生指数 ETF）、美股 SPY。
+          <strong>卖出建议看跌幅</strong>；卖出相对方向 = 基准涨幅 − 标的涨幅，不代表实际收益。基准：A股 沪深300、港股 盈富基金（恒生指数 ETF）、美股 SPY。
           全部由后端确定性重算，<strong>与你是否真的买入无关</strong>；样本不足的条目不计入胜率。
         </div>
 
@@ -990,6 +1023,7 @@ function OptionMetric(props: { label: string; value: string; sub?: string; tone?
  * 挤进去只会两边都读不清。
  */
 export function OptionAdviceCard(props: {
+  now?: Date;
   item: AdviceItem;
   busyId: string | null;
   onConfirm: (item: AdviceItem) => void;
@@ -1052,7 +1086,7 @@ export function OptionAdviceCard(props: {
           value={fmtPrice(plan.strike, currency)}
           sub={`标的现价 ${fmtPrice(plan.underlyingPrice, currency)}`}
         />
-        <OptionMetric label="到期日" value={fmtDate(plan.expiry)} sub={expiryCountdown(plan.expiry)} />
+        <OptionMetric label="到期日" value={fmtDate(plan.expiry)} sub={expiryCountdown(plan.expiry, props.now)} />
         <OptionMetric label="张数" value={fmtNum(plan.contracts, 0)} sub={`${fmtNum(multiplier, 0)} 股/张`} />
         <OptionMetric
           label="权利金（每股价 / 总额）"

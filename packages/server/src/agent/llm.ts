@@ -127,9 +127,6 @@ export function isEmptyResponse(error: unknown): boolean {
   return error instanceof LlmError && error.code === 'LLM_EMPTY';
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 /**
  * A provider complaining that the thinking trace was **missing** — the exact
@@ -406,13 +403,14 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
   /** Sleeps, but wakes immediately (and throws) when the request is cancelled. */
   function backoffSleep(ms: number, scope: HttpScope): Promise<void> {
     return new Promise((resolve, reject) => {
+      if (scope.signal.aborted) return reject(toAbortError(scope.signal.reason, scope));
       const timer = setTimeout(() => {
         scope.signal.removeEventListener('abort', onAbort);
         resolve();
       }, ms);
       const onAbort = (): void => {
         clearTimeout(timer);
-        reject(new LlmError(LLM_ABORTED_MESSAGE, LLM_ABORTED_CODE));
+        reject(toAbortError(scope.signal.reason, scope) ?? new LlmError(LLM_ABORTED_MESSAGE, LLM_ABORTED_CODE));
       };
       scope.signal.addEventListener('abort', onAbort, { once: true });
     });
@@ -545,93 +543,102 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
    */
   let echoReasoning = true;
 
+  // Cache provider capabilities for this client (one run), not across providers.
+  let plainOnly = false;
   async function chat(request: ChatRequest): Promise<ChatResult> {
     if (!config.apiKey) throw new LlmError(NOT_CONFIGURED_MESSAGE, 'NOT_CONFIGURED', 400);
     const model = request.model || config.model;
     const tracker = createMetricsTracker(request.onMetrics, model);
 
-    /** One attempt with its own abort scope. `plain` skips streaming. */
-    const attempt = async (plain: boolean, messages: LlmMessage[]): Promise<ChatResult> => {
-      const payload: Record<string, unknown> = {
-        model,
-        messages: echoReasoning ? messages : stripReasoningContent(messages),
-        temperature: request.temperature ?? config.temperature,
-        max_tokens: request.maxTokens ?? config.maxTokens,
+    // One deadline for all transport retries, format negotiation and empty responses.
+    const scope = createHttpScope(request.signal);
+    const exchange = async (): Promise<ChatResult> => {
+      const attempt = async (plain: boolean, messages: LlmMessage[]): Promise<ChatResult> => {
+        const payload: Record<string, unknown> = {
+          model,
+          messages: echoReasoning ? messages : stripReasoningContent(messages),
+          temperature: request.temperature ?? config.temperature,
+          max_tokens: request.maxTokens ?? config.maxTokens,
+        };
+        if (request.tools && request.tools.length > 0) {
+          payload.tools = request.tools;
+          payload.tool_choice = 'auto';
+        }
+        try {
+          return plain
+            ? await plainChat(request, payload, model, scope, tracker)
+            : await streamChat(request, payload, model, scope, tracker);
+        } catch (error) {
+          // The scope keeps `request.signal` wired for the whole exchange, including
+          // the streamed body read (P0-2: cancel must stop a running answer).
+          throw toAbortError(error, scope) ?? error;
+        }
       };
-      if (request.tools && request.tools.length > 0) {
-        payload.tools = request.tools;
-        payload.tool_choice = 'auto';
-      }
-      const scope = createHttpScope(request.signal);
-      try {
-        return plain
-          ? await plainChat(request, payload, model, scope, tracker)
-          : await streamChat(request, payload, model, scope, tracker);
-      } catch (error) {
-        // The scope keeps `request.signal` wired for the whole exchange, including
-        // the streamed body read (P0-2: cancel must stop a running answer).
-        throw toAbortError(error, scope) ?? error;
-      } finally {
-        scope.dispose();
-      }
-    };
 
-    /** Only these shapes are worth a second network round trip (unchanged policy). */
-    const retryable = (error: unknown): boolean =>
-      error instanceof LlmError && (error.status === 400 || error.code === 'LLM_HTTP');
+      /** Only these shapes are worth a second network round trip (unchanged policy). */
+      const retryable = (error: unknown): boolean =>
+        error instanceof LlmError && (error.status === 400 || error.status === 422);
 
-    /**
-     * One logical attempt: stream first, then fall back to non-streaming on a
-     * 400-class failure, flipping the thinking-trace echo flag if the vendor's
-     * complaint is about `reasoning_content`.
-     */
-    const attemptOnce = async (messages: LlmMessage[]): Promise<ChatResult> => {
-      try {
-        return await attempt(false, messages);
-      } catch (error) {
-        if (!retryable(error)) throw error;
+      /**
+       * One logical attempt: stream first, then fall back to non-streaming on a
+       * 400-class failure, flipping the thinking-trace echo flag if the vendor's
+       * complaint is about `reasoning_content`.
+       */
+      const attemptOnce = async (messages: LlmMessage[]): Promise<ChatResult> => {
+        try {
+          return await attempt(plainOnly, messages);
+        } catch (error) {
+          if (!retryable(error)) throw error;
 
-        const flipped = reasoningEchoFix(error, echoReasoning, messages);
-        if (flipped !== null) {
-          echoReasoning = flipped;
+          const flipped = reasoningEchoFix(error, echoReasoning, messages);
+          if (flipped !== null) {
+            echoReasoning = flipped;
+            logger?.warn?.(
+              `llm reasoning_content mismatch, retrying with echoReasoning=${flipped}`,
+              error instanceof Error ? error.message : String(error),
+            );
+            return await attempt(plainOnly, messages);
+          }
+
+          if (plainOnly || !(error instanceof LlmError) || !/stream|流式/i.test(error.message)) throw error;
+          plainOnly = true;
+          // A provider rejecting stream_options must not charge an extra round trip every turn.
           logger?.warn?.(
-            `llm reasoning_content mismatch, retrying with echoReasoning=${flipped}`,
+            'llm stream failed, retrying without streaming',
             error instanceof Error ? error.message : String(error),
           );
-          return await attempt(false, messages);
+          return await attempt(true, messages);
         }
+      };
 
-        // Some OpenAI-compatible servers reject stream_options/stream; retry once, plain.
-        logger?.warn?.(
-          'llm stream failed, retrying without streaming',
-          error instanceof Error ? error.message : String(error),
-        );
-        return await attempt(true, messages);
+      /**
+       * An empty completion (no content **and** no tool calls) is almost always a
+       * gateway hiccup rather than a real answer: production saw a 129k-token
+       * advice stage die on one blank turn, losing the whole batch. Retry it a
+       * bounded number of times before giving up.
+       */
+      let emptyRetries = 0;
+      for (;;) {
+        try {
+          return await attemptOnce(request.messages);
+        } catch (error) {
+          if (isEmptyResponse(error) && emptyRetries < LLM_MAX_EMPTY_RETRIES) {
+            emptyRetries += 1;
+            logger?.warn?.(
+              `llm returned an empty response, retrying (${emptyRetries}/${LLM_MAX_EMPTY_RETRIES})`,
+              error instanceof Error ? error.message : String(error),
+            );
+            await backoffSleep(LLM_EMPTY_RETRY_BASE_MS * emptyRetries, scope);
+            continue;
+          }
+          throw error;
+        }
       }
     };
-
-    /**
-     * An empty completion (no content **and** no tool calls) is almost always a
-     * gateway hiccup rather than a real answer: production saw a 129k-token
-     * advice stage die on one blank turn, losing the whole batch. Retry it a
-     * bounded number of times before giving up.
-     */
-    let emptyRetries = 0;
-    for (;;) {
-      try {
-        return await attemptOnce(request.messages);
-      } catch (error) {
-        if (isEmptyResponse(error) && emptyRetries < LLM_MAX_EMPTY_RETRIES) {
-          emptyRetries += 1;
-          logger?.warn?.(
-            `llm returned an empty response, retrying (${emptyRetries}/${LLM_MAX_EMPTY_RETRIES})`,
-            error instanceof Error ? error.message : String(error),
-          );
-          await sleep(LLM_EMPTY_RETRY_BASE_MS * emptyRetries);
-          continue;
-        }
-        throw error;
-      }
+    try {
+      return await exchange();
+    } finally {
+      scope.dispose();
     }
   }
 
@@ -647,7 +654,10 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
       true,
       scope,
     );
-    if (!response.body) return await plainChat(request, payload, model, scope, tracker);
+    if (response.headers.get('content-type')?.includes('application/json')) {
+      return plainChat(request, payload, model, scope, tracker, response);
+    }
+    if (!response.body) throw new LlmError('LLM 返回了空响应', 'LLM_EMPTY');
 
     let content = '';
     let reasoning = '';
@@ -661,10 +671,10 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
     const reader = response.body.getReader();
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
-    for (;;) {
+    let ended = false;
+    stream: for (;;) {
       const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
       buffer = lines.pop() ?? '';
       for (const rawLine of lines) {
@@ -672,7 +682,12 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
         if (!line || line.startsWith(':')) continue;
         if (!line.startsWith('data:')) continue;
         const payloadText = line.slice(5).trim();
-        if (payloadText === '[DONE]') continue;
+        if (payloadText === '[DONE]') {
+          ended = true;
+          // Gateways may keep the socket open after the final SSE event.
+          void reader.cancel().catch(() => undefined);
+          break stream;
+        }
         let chunk: StreamChunk;
         try {
           chunk = JSON.parse(payloadText) as StreamChunk;
@@ -714,8 +729,14 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
           toolAcc.set(index, current);
         }
       }
+      if (done) break;
     }
 
+    // A clean TCP EOF alone is not a completion: proxy timeouts can leave valid-looking
+    // partial prose or function arguments. A finish reason or [DONE] is sufficient.
+    if (!ended && !finishReason && (content.trim() || toolAcc.size)) {
+      throw new LlmError('LLM 流式连接提前中断，未收到结束标记', 'LLM_STREAM');
+    }
     const toolCalls: LlmToolCall[] = [...toolAcc.entries()]
       .sort((a, b) => a[0] - b[0])
       .filter(([, value]) => value.name)
@@ -725,7 +746,7 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
         function: { name: value.name, arguments: value.args || '{}' },
       }));
 
-    if (content.length === 0 && toolCalls.length === 0) throw new LlmError('LLM 返回了空响应', 'LLM_EMPTY');
+    if (content.trim().length === 0 && toolCalls.length === 0) throw new LlmError('LLM 返回了空响应', 'LLM_EMPTY');
     const metrics = tracker.done({ model: resolvedModel, promptTokens, completionTokens, cachedTokens });
     return {
       content,
@@ -748,8 +769,9 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
     model: string,
     scope: HttpScope,
     tracker: MetricsTracker,
+    received?: Response,
   ): Promise<ChatResult> {
-    const response = await sendHttp(payload, false, scope);
+    const response = received ?? await sendHttp(payload, false, scope);
     const json = (await response.json()) as {
       choices?: Array<{
         message?: { content?: string | null; tool_calls?: LlmToolCall[]; reasoning_content?: string | null };
@@ -769,7 +791,7 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
     // the loop then reported it as「达到最大推理轮次」 (production: an
     // auto-resumed run was blamed for a turn cap after its only turn came back
     // empty through the non-streaming fallback).
-    if (content.length === 0 && toolCalls.length === 0) throw new LlmError('LLM 返回了空响应', 'LLM_EMPTY');
+    if (content.trim().length === 0 && toolCalls.length === 0) throw new LlmError('LLM 返回了空响应', 'LLM_EMPTY');
     if (content) request.onDelta?.(content);
     const promptTokens = json.usage?.prompt_tokens ?? 0;
     const completionTokens = json.usage?.completion_tokens ?? 0;

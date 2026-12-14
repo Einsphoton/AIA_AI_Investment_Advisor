@@ -117,7 +117,7 @@ test('卖出：下跌才算「建议方向对」', () => {
   assert.ok(computed);
   assert.equal(computed.priceChangePct, -10, '原始价格变动仍为负');
   assert.equal(computed.adviceReturnPct, 10, '卖出方向调整后为正 = 建议方向对');
-  assert.equal(computed.excessPct, 5, '躲过 10% 下跌、基准同期涨 5% → 超额 = 10 − 5');
+  assert.equal(computed.excessPct, 15, '卖出相对方向 = −(标的 − 基准)，不是实际现金收益');
 });
 
 test('最大有利/最大不利取自区间内每一个交易日', () => {
@@ -413,4 +413,11 @@ test('trackAdviceOutcomes：已冻结（expired）的结果不再重算，避免
   assert.equal(result.frozen, 1);
   assert.equal(result.tracked, 0, '冻结行不参与重算');
   assert.equal(upserts.length, 0);
+});
+
+test('卖出标的和指数同跌 10% 时相对方向为 0；基准端点不齐不参与比较', () => {
+  const points = series([['2026-01-06', 100], ['2026-01-07', 90]]);
+  const args = { points, advisedAt: '2026-01-05', action: 'sell' as const };
+  assert.equal(computeOutcome({ ...args, benchmarkPoints: points })!.excessPct, 0);
+  assert.equal(computeOutcome({ ...args, benchmarkPoints: points.slice(0, 1) })!.benchmarkAvailable, false);
 });

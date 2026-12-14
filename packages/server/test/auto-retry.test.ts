@@ -762,3 +762,25 @@ test('启动自愈：被中断的恰好是最后一个阶段时，续跑完不�
     cleanup(dir, repo);
   }
 });
+test('研究未完成不启动模拟决策；定时续跑成功后只补跑决策', async () => {
+  const clock = fakeClock(Date.parse('2026-10-16T09:00:00+08:00'));
+  const { dir, repo } = tempRepo('aia-retry-paper-');
+  const options = { now: () => clock.state.now, runError: 'LLM 上游错误（HTTP 502）' as string | null };
+  const agent = fakeAgent(repo, options);
+  const scheduler = createScheduler({ getRepo: () => repo, agent: agent.runtime, logger: silentLogger,
+    timers: clock.timers, now: options.now, random: () => 0.5 });
+  try {
+    repo.saveSettings({ schedules: [assetOnlyTask({ runAdvice: true })], option: { ...repo.getSettings().option, runWithPipeline: false } });
+    scheduler.start();
+    clock.state.now += 60 * 60_000;
+    await clock.fire();
+    assert.deepEqual(agent.runCalls.map(r => r.kind), ['asset-analysis']);
+    assert.equal(loadRetryJob(repo)?.followUpFlags?.skipAdvice, false);
+    options.runError = null;
+    clock.state.now += 2 * 60_000;
+    await clock.fire();
+    assert.deepEqual(agent.resumeCalls, [agent.runCalls[0]!.id]);
+    assert.deepEqual(agent.runCalls.map(r => r.kind), ['asset-analysis', 'advice']);
+    assert.equal(scheduler.retryState(), null);
+  } finally { scheduler.stop(); cleanup(dir, repo); }
+});

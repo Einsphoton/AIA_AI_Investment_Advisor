@@ -44,3 +44,27 @@ export function budgetLine(status: MarketBudgetStatus): string {
   const refundNote = status.refund > 0 ? `（已扣回卖出返还 ${status.refund}）` : '';
   return `${status.market}：预算 ${status.budget} ${status.currency}，已用 ${status.spent}${refundNote}，剩余 ${status.remaining}（${state}）`;
 }
+
+/** Reserve only unbooked obligations. An allotted IPO already in the ledger is not charged twice. */
+export function stockReservations(repo: Repo, market: MarketBudgetStatus['market'], code: string, batchId: string) {
+  let cash = 0, shares = 0;
+  for (const item of repo.listAdvice({ status: 'pending' })) {
+    if (item.market !== market) continue;
+    if (item.instrument === 'option') {
+      if (item.option?.strategy === 'cash_secured_put') cash += item.option.strike * item.targetShares;
+      if (item.option?.strategy === 'covered_call' && item.code === code) shares += item.targetShares;
+    } else if (item.batchId === batchId || batchId.startsWith('review:')) {
+      if (item.action === 'buy') cash += item.targetShares * item.targetPrice;
+      else if (item.code === code) shares += item.targetShares;
+    }
+  }
+  for (const contract of repo.listOptionContracts({ status: 'open' })) {
+    if (contract.market !== market) continue;
+    if (contract.strategy === 'cash_secured_put') cash += contract.collateral;
+    else if (contract.underlyingCode === code) shares += contract.multiplier * contract.contracts;
+  }
+  for (const ipo of repo.listIpoSubscriptions()) {
+    if (ipo.market === market && ipo.status === 'allotted' && !ipo.transactionId) cash += ipo.allottedShares * ipo.price + ipo.fee;
+  }
+  return { cash, shares };
+}

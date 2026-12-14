@@ -1370,7 +1370,7 @@ export const DEFAULT_SERIES_CACHE_TTL_MS = 5 * 60_000;
  * writing nothing at all, after 393k prompt tokens.
  */
 export const AGENT_MAX_TURNS = 20;
-export const AGENT_MAX_TOOL_CALLS_PER_TURN = 6;
+export const AGENT_MAX_TOOL_CALLS_PER_TURN = 24;
 /**
  * Step cap (one step per LLM turn **and** per tool call). The same production run
  * used 12 + 61 = 73 of the old 80, so the step cap was about to bind as well.

@@ -44,13 +44,17 @@ import {
   type OptionQuote,
   type OptionStrategy,
   type OptionType,
+  type PaperBook,
+  type PaperOrder,
+  type Quote,
   type ToolRisk,
 } from '@aia/shared';
 import type { EventSink, LoggerLike, ToolDescriptor } from '../types/agent.js';
 import type { Repo } from '../types/repo.js';
 import type { IpoOfferRow } from '../types/models.js';
 import type { LlmToolSchema } from './llm.js';
-import { budgetLine, computeBudgetStatus } from './budget.js';
+import { marketDay, reserve } from '../services/paper.js';
+import { budgetLine, computeBudgetStatus, stockReservations } from './budget.js';
 import { compactHolding, computePosition, hasOpenPosition, round, sparkFrom } from './positions.js';
 import { recordToolEvidence, readToolEvidence } from './evidence.js';
 import {
@@ -94,6 +98,9 @@ export interface ToolContext {
   sessionId?: string;
   /** Advice batch id (per run) used by `create_advice`. */
   batchId: string;
+  /** Server-selected draft; never controlled by function arguments. */
+  paper?: PaperBook;
+  quotes?: Map<string, Quote>;
 }
 
 export interface ToolEntityEvent {
@@ -149,18 +156,6 @@ function retireDeleteRuns(repo: Repo): number {
     return repo.getSettings().watchlistRetireDeleteRuns;
   } catch {
     return DEFAULT_WATCHLIST_RETIRE_DELETE_RUNS;
-  }
-}
-
-/**
- * 是否启用预算约束。与 `computeBudgetStatus` 的 fail-open 保持一致：设置读不到时
- * 不额外拦截（既不假装有额度，也不因为读设置失败而拒绝一次合法写入）。
- */
-function budgetEnforced(repo: Repo): boolean {
-  try {
-    return repo.getSettings().enforceBudget !== false;
-  } catch {
-    return false;
   }
 }
 
@@ -275,7 +270,7 @@ const getQuote: RegisteredTool = {
       required: ['code', 'market'],
     },
   },
-  async handler(args) {
+  async handler(args, ctx) {
     const code = str(args, 'code');
     const market = marketArg(args);
     const type = typeArg(args);
@@ -289,6 +284,7 @@ const getQuote: RegisteredTool = {
         attemptWarnings.length > 0 ? { 数据源尝试: attemptWarnings } : undefined,
       );
     }
+    ctx.quotes?.set(`${market}:${type}:${code.toUpperCase()}`, result.value);
     return ok(`${result.value.name} ${result.value.price} ${result.value.currency}（${result.value.changePct}%）`, {
       quote: result.value,
       sources: result.sources,
@@ -1075,9 +1071,10 @@ const createAdvice: RegisteredTool = {
   requiresWrite: 'advice',
   descriptor: {
     name: 'create_advice',
+    kinds: ['advice', 'chat', 'scheduled', 'custom'],
     description:
-      '写入一条待确认的买卖建议（受当月预算约束：预算耗尽的市场不得买入，且单笔金额不得超过当月预算剩余）。' +
-      '若标的已在持仓或「我的标的」中，请带上 assetId / watchItemId；不带则会被视为跳过候选池的「池外建议」。' +
+      '生成一条股票或 ETF 模拟限价单，不能直接成交或写入真实持仓。模拟余额需覆盖成本。' +
+      '务必先调用 get_quote 核实相同市场、品种、代码的近期报价。已知来源时带上 assetId / watchItemId，复核时由系统重新匹配。' +
       '【交易单位】A 股/场内基金买入必须是 100 股（份）的整数倍，科创板最小 200 股；卖出可按持仓清零股；港股按手、美股 1 股起。' +
       '不符合交易单位的份额会被直接拒绝，请一次报对。',
     parameters: {
@@ -1085,7 +1082,7 @@ const createAdvice: RegisteredTool = {
       properties: {
         code: { type: 'string' },
         market: { type: 'string', enum: ['CN', 'HK', 'US'] },
-        type: { type: 'string', enum: ['stock', 'etf', 'fund'] },
+        type: { type: 'string', enum: ['stock', 'etf'] },
         action: { type: 'string', enum: ['buy', 'sell'] },
         targetShares: {
           type: 'number',
@@ -1095,15 +1092,17 @@ const createAdvice: RegisteredTool = {
         targetPrice: {
           type: 'number',
           description:
-            '建议价格（限价参考）。买入时 targetShares × targetPrice 不得超过当月该市场预算剩余。',
+            '模拟限价。买入金额及单边模拟成本合计不得超过该市场模拟可用现金。',
         },
         reason: { type: 'string', description: '理由，必须引用工具返回的具体数据' },
+        counterEvidence: { type: 'string', description: '最强反方证据或不确定性；不得杜撰数据。缺失则不得进入人工复核。' },
+        invalidation: { type: 'string', description: '使结论失效的可观察条件与复查动作。缺失则不得进入人工复核。' },
         confidence: { type: 'number', description: '0-1 置信度' },
         assetName: { type: 'string' },
         assetId: { type: 'string', description: '若为持仓则填资产 id' },
         watchItemId: { type: 'string', description: '若为自选标的则填标的 id' },
       },
-      required: ['code', 'market', 'action', 'targetShares', 'targetPrice', 'reason'],
+      required: ['code', 'market', 'type', 'action', 'targetShares', 'targetPrice', 'reason'],
     },
   },
   async handler(args, ctx) {
@@ -1119,8 +1118,37 @@ const createAdvice: RegisteredTool = {
       return fail('参数不完整', 'bad_request', 'targetShares / targetPrice 必须为正数，reason 必填');
     }
     if (!code) return fail('缺少代码', 'bad_request', 'code 必填（不能为空）');
+    const assetName = str(args, 'assetName') || ctx.repo.findAsset(code, market, type)?.name ||
+      ctx.repo.findWatchItem(code, market, type)?.name || code;
+    if (ctx.paper) {
+      if (type === 'fund') return fail('仅模拟股票和 ETF', 'unsupported', '场外基金尚无模拟成交模型，请仅作研究。');
+      if (!['CN', 'HK', 'US'].includes(str(args, 'market')) || !['stock', 'etf'].includes(str(args, 'type'))) {
+        return fail('请明确市场及品种', 'bad_request', 'market 必须为 CN/HK/US，type 必须为 stock/etf。');
+      }
+      const quote = ctx.quotes?.get(`${market}:${type}:${code.toUpperCase()}`);
+      const age = Date.now() - Date.parse(quote?.updatedAt ?? '');
+      if (!quote || quote.market !== market || quote.code.toUpperCase() !== code.toUpperCase() || !(quote.price > 0) || !Number.isFinite(quote.price)
+          || !Number.isFinite(age) || age < -300000 || age > 4 * 86400000) {
+        return fail('缺少有效报价', 'quote_required', '请先用 get_quote 核实相同市场、品种和代码，报价时间超过 4 天或缺失时仅观察');
+      }
+      const order: PaperOrder = { id: randomUUID(), runId: ctx.runId, code: code.toUpperCase(), market, type,
+        name: quote.name || assetName, action, shares: targetShares, limit: targetPrice, reason: reason.slice(0, 1200),
+        counterEvidence: typeof args.counterEvidence === 'string' ? args.counterEvidence.trim().slice(0, 240) : '',
+        invalidation: typeof args.invalidation === 'string' ? args.invalidation.trim().slice(0, 240) : '',
+        quote: { price: quote.price, source: quote.source, asOf: quote.updatedAt },
+        submitted: marketDay(market), status: 'pending' };
+      const rejection = reserve(ctx.paper, order);
+      if (rejection) return fail(rejection, 'paper_risk', rejection);
+      return ok(`模拟限价单已暂存：${action} ${code} × ${targetShares}`, { order, note: '本轮成功后提交模拟账户，未成交、不涉及真实交易' });
+    }
+    // Legacy/manual review path: no await between the reservation check and the SQLite write.
+    if (ctx.batchId.startsWith('review:') && ctx.repo.listAdvice({ batchId: ctx.batchId }).length) {
+      return fail('已提交复核', 'duplicate', '同一模拟单不能重复转为待确认建议');
+    }
+    const reserved = stockReservations(ctx.repo, market, code, ctx.batchId);
     const budget = computeBudgetStatus(ctx.repo);
     const marketBudget = budget.markets.find((m) => m.market === market);
+    if (action === 'buy' && !marketBudget) return fail('预算不可用', 'budget_unavailable', '无法核实预算，不写入买入建议');
     if (action === 'buy' && marketBudget?.exhausted) {
       return fail(
         `${market} 预算已用尽，拒绝买入建议`,
@@ -1136,6 +1164,9 @@ const createAdvice: RegisteredTool = {
     const positionShares = positionAsset
       ? computePosition(ctx.repo.listTransactions(positionAsset.id)).shares
       : undefined;
+    if (action === 'sell' && targetShares > (positionShares ?? 0) - reserved.shares + 1e-6) {
+      return fail('超过可卖持仓', 'insufficient_shares', `扣除预占后可卖 ${Math.max(0, (positionShares ?? 0) - reserved.shares)} 股`);
+    }
     const lotProblem = checkShareLot({
       market,
       type,
@@ -1153,10 +1184,10 @@ const createAdvice: RegisteredTool = {
 
     // 机械落地校验 ②：单笔金额不得透支当月预算。
     // 与上面「是否用尽」互补：那条只判 0/1，这条保证单笔不透支。
-    if (action === 'buy' && marketBudget && budgetEnforced(ctx.repo)) {
+    if (action === 'buy' && marketBudget && ctx.repo.getSettings().enforceBudget !== false) {
       const amountProblem = checkBuyAmount({
         amount: targetShares * targetPrice,
-        remaining: marketBudget.remaining,
+        remaining: Math.max(0, marketBudget.remaining - reserved.cash),
         currency: marketBudget.currency,
         price: targetPrice,
       });
@@ -1168,35 +1199,30 @@ const createAdvice: RegisteredTool = {
       }
     }
 
-    // Expire the previous batch's pending advice (docs/API.md §6).
-    ctx.repo.expirePendingAdvice(ctx.batchId);
-    // 按 code 反查补全来源链接：标的其实在持仓/我的标的里、只是模型没带 id 时，
-    // 不带链接会被界面误标成「池外新标的」。补全后来源才如实。
-    const assetId = str(args, 'assetId') || ctx.repo.findAsset(code, market, type)?.id || null;
-    const watchItemId = str(args, 'watchItemId') || ctx.repo.findWatchItem(code, market, type)?.id || null;
-    const name =
-      str(args, 'assetName') ||
-      (assetId ? ctx.repo.getAsset(assetId)?.name : undefined) ||
-      (watchItemId ? ctx.repo.getWatchItem(watchItemId)?.name : undefined) ||
-      (await ds.resolveInstrument({ code, market, type }))?.value.name ||
-      code;
-    const row = ctx.repo.createAdvice({
-      id: randomUUID(),
-      batchId: ctx.batchId,
-      assetId,
-      watchItemId,
-      assetName: name,
-      code,
-      market,
-      type,
-      action,
-      targetShares,
-      targetPrice,
-      currency: MARKET_CURRENCY[market],
-      reason,
-      confidence: Math.max(0, Math.min(num(args, 'confidence', 0.6), 1)),
-      status: 'pending',
-      createdAt: new Date().toISOString(),
+    const assetId = positionAsset?.id ?? null;
+    const watchItemId = ctx.repo.findWatchItem(code, market, type)?.id ?? null;
+    const name = assetName;
+    const row = ctx.repo.transaction(() => {
+      const created = ctx.repo.createAdvice({
+        id: randomUUID(),
+        batchId: ctx.batchId,
+        assetId,
+        watchItemId,
+        assetName: name,
+        code,
+        market,
+        type,
+        action,
+        targetShares,
+        targetPrice,
+        currency: MARKET_CURRENCY[market],
+        reason,
+        confidence: Math.max(0, Math.min(num(args, 'confidence', 0.6), 1)),
+        status: 'pending',
+        createdAt: new Date().toISOString(),
+      });
+      if (!ctx.batchId.startsWith('review:')) ctx.repo.expirePendingAdvice(ctx.batchId, 'stock');
+      return created;
     });
     // 软校验：reason 里的精确数字能否在本次工具返回里找到出处。只提醒、不拦截。
     const groundWarning = groundingWarning(reason, readToolEvidence(ctx.runId));
@@ -1574,12 +1600,12 @@ const createOptionAdvice: RegisteredTool = {
     name: 'create_option_advice',
     kinds: ['option-advice'],
     description:
-      '写入一条待确认的**卖出期权**建议（covered_call 覆盖式卖 Call / cash_secured_put 现金担保卖 Put）。' +
+      '仅计算和校验一条**卖出期权**研究方案（covered_call 覆盖式卖 Call / cash_secured_put 现金担保卖 Put）。' +
       '合约条件必须来自 list_option_chain / screen_option_candidates 的真实返回（optionCode / strike / expiry / premium / 乘数），严禁自己拼接或编造。' +
       '系统会机械校验（服务端读实际持股与设置里的可用现金，不信你声明的数字）：市场仅限港股/美股；strategy 与 optionType 必须自洽；' +
       '覆盖式卖 Call 的 乘数 × 张数 不得超过实际持股；现金担保卖 Put 的 行权价 × 乘数 × 张数 不得超过该市场可用现金；到期日必须是未来日期。' +
       '被拒绝时会返回 maxContracts / requiredShares 等可改正的数字，请按提示重写。' +
-      '建议只是「待确认」：真实卖出由用户在期权确认弹窗里填写最终条件后确认，你不能声称已经卖出。',
+      '不写入真实账户建议，你不能声称已经卖出。',
     parameters: {
       type: 'object',
       properties: {
@@ -1829,32 +1855,37 @@ const createOptionAdvice: RegisteredTool = {
       };
     }
     const acceptedPremium = plan.premium;
+    if (ctx.paper) {
+      return ok(`仅研究：${plan.optionCode}，未写入待确认建议`, { plan, researchOnly: true, note: '期权尚无独立模拟验证，不进入实盘建议' });
+    }
 
     const watchItemId = ctx.repo.findWatchItem(code, market, 'stock')?.id ?? null;
-    ctx.repo.expirePendingAdvice(ctx.batchId);
-    const row = ctx.repo.createAdvice({
-      id: randomUUID(),
-      batchId: ctx.batchId,
-      assetId: heldAsset?.id ?? null,
-      watchItemId,
-      assetName: snapshot.name || heldAsset?.name || code,
-      // 语义（Lead 裁定）：code/market/type 一律填**标的**，合约信息只放 option_plan。
-      // 这样 origin 推导与 findAsset 担保校验都基于标的，且 InstrumentType 不引入 'option'。
-      code,
-      market,
-      type: heldAsset?.type ?? 'stock',
-      instrument: 'option',
-      optionPlan: plan,
-      action: 'sell',
-      targetShares: requiredShares,
-      targetPrice: acceptedPremium,
-      currency,
-      reason,
-      confidence: Math.max(0, Math.min(num(args, 'confidence', 0.6), 1)),
-      status: 'pending',
-      createdAt: new Date().toISOString(),
+    const row = ctx.repo.transaction(() => {
+      const created = ctx.repo.createAdvice({
+        id: randomUUID(),
+        batchId: ctx.batchId,
+        assetId: heldAsset?.id ?? null,
+        watchItemId,
+        assetName: snapshot.name || heldAsset?.name || code,
+        // 语义（Lead 裁定）：code/market/type 一律填**标的**，合约信息只放 option_plan。
+        // 这样 origin 推导与 findAsset 担保校验都基于标的，且 InstrumentType 不引入 'option'。
+        code,
+        market,
+        type: heldAsset?.type ?? 'stock',
+        instrument: 'option',
+        optionPlan: plan,
+        action: 'sell',
+        targetShares: requiredShares,
+        targetPrice: acceptedPremium,
+        currency,
+        reason,
+        confidence: Math.max(0, Math.min(num(args, 'confidence', 0.6), 1)),
+        status: 'pending',
+        createdAt: new Date().toISOString(),
+      });
+      ctx.repo.expirePendingAdvice(ctx.batchId, 'option');
+      return created;
     });
-
     const groundWarning = groundingWarning(reason, readToolEvidence(ctx.runId));
     const label = `${OPTION_STRATEGY_LABELS[strategy]} ${plan.optionCode}`;
     return ok(
@@ -3378,6 +3409,9 @@ export async function executeTool(name: string, argsJson: string, ctx: ToolConte
     const available = [...TOOL_MAP.keys(), ...externalMap().keys()].join(', ');
     return fail(`未知工具 ${name}`, 'unknown_tool', `工具「${name}」不存在。可用工具：${available}`);
   }
+  if (ctx.kind === 'option-advice' && name === 'create_advice') {
+    return fail('期权阶段仅供研究', 'research_only', '期权研究不能提交股票订单。');
+  }
   if (builtin?.requiresWrite && !ctx.allowWrites.has(builtin.requiresWrite)) {
     return writeDenied(name, builtin.requiresWrite);
   }
@@ -3400,6 +3434,10 @@ export async function executeTool(name: string, argsJson: string, ctx: ToolConte
 
   const risk: ToolRisk = builtin ? riskOfBuiltin(builtin) : (external as ExternalTool).risk;
 
+  // Use one key for market aliases (e.g. 700 and 00700), including deferred approvals.
+  if (ctx.paper && (name === 'get_quote' || name === 'create_advice') && typeof args.code === 'string') {
+    args.code = ds.normalizeCode(marketArg(args), args.code);
+  }
   // P1-1 policy gate (deny list / write-approval mode) runs before anything else.
   if (interceptor) {
     let decision: ToolCallDecision;
@@ -3425,7 +3463,7 @@ export async function executeTool(name: string, argsJson: string, ctx: ToolConte
     if (!result.ok) outcome = 'failed';
     // 机械接地校验的证据来源：只记成功返回，且**在剥离 untrusted 包装之前**记录，
     // 这样「本次 run 到底拿到了什么数据」是干净可比的（见 agent/evidence.ts）。
-    if (result.ok) recordToolEvidence(ctx.runId, name, result.content);
+    if (result.ok && risk !== 'write') recordToolEvidence(ctx.runId, name, result.content);
     // P2: every network-sourced payload is fenced as untrusted data (covers MCP too).
     if (risk === 'external' && result.ok && result.content) {
       result = { ...result, content: wrapUntrustedContent(name, result.content) };

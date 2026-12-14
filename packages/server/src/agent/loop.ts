@@ -4,15 +4,14 @@
  * Guarantees:
  *  - never rejects: any failure lands in `run.status = 'error'` + `run.error`
  *  - every step is persisted (`agent_steps`) and streamed (`step`)
- *  - a failing tool becomes a structured tool message (max 3 identical failures,
- *    then the tool is withdrawn for the rest of the run)
+ *  - a failing tool becomes a structured tool message (two failures block only
+ *    the same tool + arguments; other instruments can still use the tool)
  *  - `AGENT_MAX_TURNS` / `AGENT_MAX_TOOL_CALLS_PER_TURN` / `AGENT_MAX_STEPS`
  *    are hard caps
  *  - P0-1: the message list is compacted (`agent/context.ts`) before **every**
  *    LLM call. Shrink → drop-oldest-group → hard-trim keep the request inside
  *    `llm.contextTokens`; if even that cannot fit (e.g. the system prompt alone
- *    is larger than the budget) the run continues but logs/emits a warning with
- *    the overflow size instead of silently pretending the budget was respected.
+ *    is larger than the budget) the run stops before sending a doomed request.
  *  - P0-2: `request.signal` cancels the run at the next turn/tool boundary and
  *    the partial answer stays in `run.summary` (`status='error'`, `error='已取消'`).
  *    A tool call that is **already in flight** finishes (its HTTP request is not
@@ -52,6 +51,7 @@ import {
 import type { AgentDeps, AgentRunRequest, EventSink } from '../types/agent.js';
 import type { RunMessageRow, RunRow } from '../types/models.js';
 import { createLlmClient, LlmError, NOT_CONFIGURED_MESSAGE, type LlmClient, type LlmMessage, type LlmToolSchema } from './llm.js';
+import { commitOrders, readBook } from '../services/paper.js';
 import { compactContext } from './context.js';
 import { clearToolEvidence } from './evidence.js';
 import { buildSystemPrompt, personaSummary } from './prompts.js';
@@ -63,8 +63,7 @@ const DEFAULT_WRITES: Record<string, AllowWrite[]> = {
   'watchlist-analysis': ['watchlist'],
   // 打新分析：写入新股记录（结论/建议股数）；申购与中签登记由用户在前端确认，默认不开放。
   'ipo-analysis': ['ipo'],
-  // 期权卖权：复用 advice 写域写「待确认卖权建议」（advice 表已加 instrument/option_plan），
-  // 不新开写域——确认成交走 /api/advice/:id/confirm-option，由用户在前端触发。
+  // 期权研究沿用 advice 工具权限，但不生成待确认建议。
   'option-advice': ['advice'],
   // 经济危机预测：写入一次评估（crisis_assessments 只增不改；快照/分数/active 由服务端覆盖）。
   'crisis-analysis': ['crisis'],
@@ -164,6 +163,38 @@ function historyToMessages(history: ChatMessage[]): LlmMessage[] {
   return out;
 }
 
+// Stable object-key ordering without changing array order or coercing malformed inputs.
+function canonicalArgs(raw: string): string {
+  try {
+    return JSON.stringify(JSON.parse(raw), (_, value: unknown) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value);
+  } catch { return raw; }
+}
+
+// A crash can occur after the assistant turn is saved but before the batch of
+// tool replies is persisted. Repair the protocol; NEVER replay a write here.
+function repairTranscript(stored: LlmMessage[]): LlmMessage[] {
+  const result: LlmMessage[] = [];
+  const missing = new Map<string, string>();
+  const flush = () => {
+    for (const [id, name] of missing) result.push({ role: 'tool', name, tool_call_id: id,
+      content: '[运行中断] 执行结果未知。请先查询当前状态，不得直接重复写入。' });
+    missing.clear();
+  };
+  for (const message of stored) {
+    if (message.role === 'tool') {
+      if (!message.tool_call_id || !missing.delete(message.tool_call_id)) continue;
+    } else {
+      flush();
+      for (const call of message.tool_calls ?? []) missing.set(call.id, call.function.name);
+    }
+    result.push(message);
+  }
+  flush();
+  return result;
+}
+
 /** Executes a full agent run to completion. Never rejects. */
 export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promise<AgentRun> {
   const repo = deps.getRepo();
@@ -197,6 +228,16 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
 
   safeEmit(request.sink, { type: 'run-started', runId, kind: request.kind, title: request.title });
 
+  // Preserve the historical loop clock and step budget. Preparation is measured separately.
+  const prep = request.preparationStartedAt;
+  const preparation = !resumeRunId && prep !== undefined && prep > 0 && prep <= Date.parse(startedAt)
+    ? repo.addStep({ id: randomUUID(), runId, index: 0, label: '数据预取与准备', status: 'done',
+        detail: `阶段启动至进入 Agent Loop，耗时 ${Date.parse(startedAt) - prep} ms`,
+        startedAt: new Date(prep).toISOString(), finishedAt: startedAt,
+        toolName: null, toolArgs: null, toolResult: null })
+    : null;
+  if (preparation) safeEmit(request.sink, { type: 'step', step: preparation });
+
   if (!client.isConfigured()) {
     const finished = repo.updateRun(runId, {
       status: 'error',
@@ -212,7 +253,18 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
       summary: '',
       error: NOT_CONFIGURED_MESSAGE,
     });
-    return toAgentRun(finished ?? run, []);
+    return toAgentRun(finished ?? run, preparation ? [preparation] : []);
+  }
+
+  // Empty scopes are known before inference; preserve a normal run record for the scheduler/UI.
+  const empty = !resumeRunId && !request.signal?.aborted && (
+    request.kind === 'asset-analysis' && request.target === 'assets:0' ? '没有持仓可分析。' :
+    request.kind === 'option-advice' && request.target === 'option:0' ? '没有可用于期权研究的担保物。' :
+    request.kind === 'ipo-analysis' && request.target === 'ipo:0' ? request.goal.split('请在总结')[0]?.trim() : null);
+  if (empty) {
+    const finished = repo.updateRun(runId, { status: 'done', summary: empty, finishedAt: new Date().toISOString() });
+    safeEmit(request.sink, { type: 'run-finished', runId, status: 'done', summary: empty, error: null });
+    return toAgentRun(finished ?? run, preparation ? [preparation] : []);
   }
 
   let stepIndex = 0;
@@ -224,7 +276,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
     const row = repo.addStep({
       id: randomUUID(),
       runId,
-      index: stepIndex++,
+      index: stepIndex++ + (preparation ? 1 : 0),
       label,
       status: 'running',
       detail,
@@ -259,14 +311,27 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
     target: request.target ?? null,
     sessionId: request.sessionId,
     batchId,
+    quotes: new Map(),
   };
 
   const settings = safeSettings(deps);
+  // The model can only stage simulated orders. No partially completed run publishes trades.
+  if (allowWrites.has('advice')) {
+    try {
+      context.paper = readBook(repo, settings.persona);
+    } catch {
+      const error = '模拟账本读取失败，未执行本轮任务，请检查设置或数据库';
+      const failed = repo.updateRun(runId, { status: 'error', error, finishedAt: new Date().toISOString() });
+      safeEmit(request.sink, { type: 'run-finished', runId, status: 'error', summary: '', error });
+      return toAgentRun(failed ?? run, preparation ? [preparation] : []);
+    }
+  }
+  const initialOrders = context.paper?.orders.length ?? 0;
   const systemPrompt = buildSystemPrompt({
     persona: settings.persona,
     reportStyle: settings.reportStyle,
     kind: request.kind,
-    extra: `【运行上下文】投资性格：${personaSummary(settings.persona)}。本次运行授权写入：${
+    extra: `【模拟优先:${settings.persona}】create_advice 仅暂存模拟股票/ETF订单，create_option_advice 仅计算研究方案。不得宣称成交或提供未经验证的实盘指令。\n【运行上下文】投资性格：${personaSummary(settings.persona)}。本次运行授权写入：${
       allowWrites.size > 0 ? [...allowWrites].join('、') : '无（仅只读）'
     }。`,
   });
@@ -345,11 +410,22 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
       });
       safeEmit(request.sink, { type: 'error', message });
       safeEmit(request.sink, { type: 'run-finished', runId, status: 'error', summary: '', error: message });
-      return toAgentRun(failed ?? run, []);
+      return toAgentRun(failed ?? run, preparation ? [preparation] : []);
     }
-    const restored = stored.map(runMessageToLlmMessage);
+    const previousPersona = stored[0]?.role === 'system' ? /【模拟优先:([a-z]+)】/.exec(stored[0].content)?.[1] : null;
+    if (context.paper && previousPersona && previousPersona !== settings.persona) {
+      const error = '投资性格已变更，原任务不能跨性格续跑，请重新分析';
+      const failed = repo.updateRun(runId, { status: 'error', error, finishedAt: new Date().toISOString() });
+      safeEmit(request.sink, { type: 'run-finished', runId, status: 'error', summary: '', error });
+      return toAgentRun(failed ?? run, preparation ? [preparation] : []);
+    }
+    const restored = repairTranscript(stored.map(runMessageToLlmMessage));
+    if (request.kind === 'advice' && restored[0]?.role === 'system') restored[0].content = systemPrompt;
     if (restored[0]?.role !== 'system') push({ role: 'system', content: systemPrompt });
     for (const message of restored) push(message);
+    if (request.kind === 'advice' && context.paper) {
+      push({ role: 'user', content: `上轮未成功提交的模拟草稿已丢弃。请按当前模拟账户重新检查，已挂单不要重复：${JSON.stringify(context.paper.orders.filter(o => o.status === 'pending'))}` });
+    }
     appendGoal();
   } else if (request.kind === 'chat' && request.messages?.length) {
     push({ role: 'system', content: systemPrompt });
@@ -363,10 +439,21 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
   // P1-4: a resumed run continues an unfinished job, so it gets the same budget
   // as a fresh run. The old 8-turn top-up (`AGENT_RESUME_EXTRA_TURNS`) could not
   // finish a pipeline stage and made every auto-retry fail the same way.
-  const defaultTurns = resumeRunId ? AGENT_RESUME_TURNS : AGENT_MAX_TURNS;
+  const defaultTurns = request.kind === 'advice' ? 10 : resumeRunId ? AGENT_RESUME_TURNS : AGENT_MAX_TURNS;
   const maxTurns = Math.max(1, Math.min(request.maxTurns ?? defaultTurns, AGENT_MAX_TURNS));
-  const allTools = llmToolSchemas(request.kind, [...allowWrites]);
-  const withdrawn = new Set<string>();
+  const allTools = llmToolSchemas(request.kind, [...allowWrites]).filter(tool => {
+    if (request.kind !== 'advice') return true;
+    // The goal already includes portfolio context, IPO and crisis summaries.
+    return !/^(list_option_chain|screen_option_candidates|list_ipo_offers|get_ipo_offer|get_ipo_prospectus|get_crisis_indicators)$/.test(tool.function.name);
+  });
+  let failedOrders = 0;
+  let deferredOrders = 0;
+  const deferredCalls = new Set<string>();
+  const seenFailures = new Set<string>();
+  const successfulWrites = new Set<string>();
+  let stalledTurns = 0;
+  let stalled = false;
+  let skippedCalls = 0;
   const failureCounts = new Map<string, number>();
   /**
    * `tool\u0000args` → how many times this exact read-only call already returned
@@ -412,7 +499,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
         label: `第 ${turns}/${maxTurns} 轮推理`,
       });
 
-      const activeTools: LlmToolSchema[] = allTools.filter((tool) => !withdrawn.has(tool.function.name));
+      const activeTools: LlmToolSchema[] = allTools;
 
       // P0-1: deterministic compaction right before the request goes out.
       const compacted = compactContext(messages, {
@@ -445,9 +532,11 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
         );
         const overStep = addStep(
           '上下文超预算',
-          `压缩后仍超出预算 ${compacted.overflowTokens} tokens（上下文 ${compacted.afterTokens} / 预算 ${llmConfig.contextTokens}）；请求仍会发出，但可能被模型拒绝或截断。请调大「上下文预算」或减少持仓/标的数量。`,
+          `压缩后仍超出预算 ${compacted.overflowTokens} tokens（上下文 ${compacted.afterTokens} / 预算 ${llmConfig.contextTokens}）；未向模型发送本轮请求。请调大「上下文预算」或减少持仓/标的数量。`,
         );
         finishStep(overStep, 'error', `超出 ${compacted.overflowTokens} tokens`);
+        runError = `上下文超预算 ${compacted.overflowTokens} tokens，请调大上下文预算或缩小任务范围。`;
+        break;
       }
 
       const step = addStep(`LLM 推理（第 ${turns} 轮）`, `发送 ${messages.length} 条消息，可用工具 ${activeTools.length} 个`);
@@ -509,13 +598,19 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
         }${result.ttftMs !== null ? `，首字 ${result.ttftMs}ms` : ''}）`,
       );
 
+      if (result.finishReason === 'length' || result.finishReason === 'content_filter') {
+        runError = `模型输出不完整（${result.finishReason}），未执行本轮工具，请缩小任务或调整输出限制`;
+        break;
+      }
       if (result.toolCalls.length === 0) {
         finalText = resultText;
         converged = true;
         break;
       }
 
-      const calls = result.toolCalls.slice(0, AGENT_MAX_TOOL_CALLS_PER_TURN);
+      const calls = result.toolCalls;
+      const callLimit = Math.min(calls.length, AGENT_MAX_TOOL_CALLS_PER_TURN);
+      let progressed = false;
       push({
         role: 'assistant',
         content: result.content || null,
@@ -555,7 +650,15 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
         // `reservedKeys` covers the *same batch*: two identical calls emitted in one
         // assistant message both start before either finishes, so the completed
         // counter alone would let the duplicate through.
-        const dedupeKey = `${name}\u0000${rawArgs}`;
+        const dedupeKey = `${name}\u0000${canonicalArgs(rawArgs)}`;
+        if (deferredCalls.has(dedupeKey)) {
+          return { call, content: '[未再次执行] 同一写入已提交审批，请勿重复申请。' };
+        }
+        if ((failureCounts.get(dedupeKey) ?? 0) >= 2) {
+          return { call, content: '[未再次执行] 相同参数已失败两次，请更换来源、纠正参数或声明数据缺失。' };
+        }
+        // A different symbol failing is new information; only a repeated failure is a stall.
+        if (!seenFailures.has(dedupeKey) && !repeatCounts.has(dedupeKey)) progressed = true;
         const dedupeEligible = riskOfTool(name) !== 'write';
         const alreadyDone = dedupeEligible && repeatCounts.has(dedupeKey);
         const alreadyReserved = dedupeEligible && !alreadyDone && reservedKeys.has(dedupeKey);
@@ -604,8 +707,22 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
         });
         finishStep(toolStep, outcome.ok ? 'done' : 'error', outcome.summary, outcome.content);
 
-        if (outcome.ok) {
-          failureCounts.set(name, 0);
+        const deferred = !outcome.ok && outcome.content.includes('"error":"pending_approval"');
+        if (deferred) deferredCalls.add(dedupeKey);
+        if (name === 'create_advice' && !outcome.ok) {
+          if (deferred) deferredOrders++;
+          else failedOrders++;
+        }
+        if (outcome.ok || deferred) {
+          progressed = true;
+          failureCounts.delete(dedupeKey);
+          // Portfolio reads made before a write may now be stale.
+          if (!dedupeEligible) {
+            successfulWrites.add(name);
+            for (const key of repeatCounts.keys()) {
+              if (/^(list_assets|get_asset|list_watchlist|get_budget|list_ipo_offers|get_ipo_offer)\x00/.test(key)) repeatCounts.delete(key);
+            }
+          }
           if (dedupeEligible) {
             reservedKeys.delete(dedupeKey);
             repeatCounts.set(dedupeKey, (repeatCounts.get(dedupeKey) ?? 0) + 1);
@@ -614,21 +731,10 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
           // A failed call is not a reusable result: release the reservation so a
           // later retry with the same arguments is really executed.
           if (dedupeEligible) reservedKeys.delete(dedupeKey);
-          const count = (failureCounts.get(name) ?? 0) + 1;
-          failureCounts.set(name, count);
-          if (count >= 3) {
-            withdrawn.add(name);
-            deps.logger.warn(`tool ${name} withdrawn after ${count} consecutive failures`);
-          }
+          seenFailures.add(dedupeKey);
+          failureCounts.set(dedupeKey, (failureCounts.get(dedupeKey) ?? 0) + 1);
         }
-
-        return {
-          call,
-          content:
-            !outcome.ok && failureCounts.get(name)! >= 3
-              ? `${outcome.content}\n\n[系统提示] 工具 ${name} 已连续失败 3 次，本工具已停用；请基于已有信息作答，并在结论中说明该数据缺失。`
-              : outcome.content,
-        };
+        return { call, content: outcome.content };
       };
 
       // P2: read/external tools of one assistant message run concurrently (bounded),
@@ -636,7 +742,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
       // legitimately emits several independent lookups per turn, which used to be
       // executed strictly one after another.
       let callIndex = 0;
-      while (callIndex < calls.length) {
+      while (callIndex < callLimit) {
         if (stepIndex >= AGENT_MAX_STEPS) break;
         if (isAborted()) {
           // P0-2: no new tool call once cancelled (its step is never created).
@@ -647,7 +753,8 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
 
         const batch: (typeof calls)[number][] = [];
         while (
-          callIndex < calls.length &&
+          callIndex < callLimit &&
+          stepIndex + batch.length < AGENT_MAX_STEPS &&
           batch.length < AGENT_TOOL_CONCURRENCY &&
           riskOfTool(calls[callIndex]!.function.name) !== 'write'
         ) {
@@ -677,15 +784,23 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
       // `resume` (P1-3) would inherit them. Cancelled / skipped calls get a stub.
       for (const call of calls) {
         if (answered.has(call.id)) continue;
+        skippedCalls += 1;
         push({
           role: 'tool',
           tool_call_id: call.id,
           name: call.function.name,
-          content: isAborted() ? CANCELLED_TOOL_RESULT : STEP_CAP_TOOL_RESULT,
+          content: isAborted() ? CANCELLED_TOOL_RESULT : stepIndex >= AGENT_MAX_STEPS ? STEP_CAP_TOOL_RESULT
+            : `[未执行] 超出单轮 ${callLimit} 次工具调用上限。请下一轮只补未执行项。`,
         });
       }
 
       if (cancelled) break;
+      stalledTurns = progressed ? 0 : stalledTurns + 1;
+      if (stalledTurns >= 2 && turns < maxTurns) {
+        stalled = true;
+        deps.logger.warn(`run ${runId}: two turns without successful new tool results, summarizing`);
+        break;
+      }
     }
   } catch (error) {
     runError = error instanceof Error ? error.message : String(error);
@@ -699,7 +814,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
     runError = runError ?? CANCELLED_ERROR;
   }
 
-  if (!finalText) {
+  if (!finalText && (cancelled || runError)) {
     // P0-2: a cancelled run keeps the text it already produced — the answer
     // streamed during the interrupted turn wins, then the last full answer, then
     // the last assistant message still in context.
@@ -723,9 +838,11 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
     );
     push({ role: 'user', content: WRAP_UP_INSTRUCTION });
     try {
+      const compacted = compactContext(messages, { budgetTokens: llmConfig.contextTokens,
+        outputReserveTokens: AGENT_OUTPUT_RESERVE_TOKENS, minRecentTurns: AGENT_MIN_RECENT_TURNS });
+      if (compacted.overflowTokens) throw new Error('收尾上下文超预算，请缩小任务范围');
       const result = await client.chat({
-        // No `tools` on purpose: this turn must produce prose, not more calls.
-        messages,
+        messages: compacted.messages,
         signal: request.signal,
         onDelta: (delta) => {
           streamedText += delta;
@@ -734,6 +851,9 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
       });
       promptTokens += result.promptTokens;
       completionTokens += result.completionTokens;
+      if (result.finishReason === 'length' || result.finishReason === 'content_filter') {
+        throw new Error(`模型输出不完整（${result.finishReason}），收尾结论已截断`);
+      }
       const text = result.content.trim();
       if (text) push({ role: 'assistant', content: text });
       finishStep(
@@ -751,6 +871,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
         cancelled = true;
         runError = CANCELLED_ERROR;
       }
+      runError ??= message;
       finishStep(step, 'error', message);
       return '';
     }
@@ -776,9 +897,39 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
     );
   }
 
+  if (isAborted()) runError = CANCELLED_ERROR;
+  if (!runError && request.kind === 'crisis-analysis' && !successfulWrites.has('save_crisis_assessment')) {
+    runError = '危机分析未提交评估，不能把文字总结视为已完成';
+  }
+  if (!runError && stalled && request.kind !== 'chat' && request.kind !== 'custom') {
+    runError = '工具连续两轮没有新结果，已提前停止；请检查工具报错与数据源。';
+  }
+  if (context.paper && !runError) {
+    const orders = context.paper.orders.slice(initialOrders);
+    if (request.kind === 'advice' && !orders.length && !successfulWrites.has('create_advice') && !/NO_ACTION|INSUFFICIENT_DATA/.test(finalText)) {
+      finalText = `【未提交模拟单】以下仅为研究说明，不是已执行的操作。\n${finalText}`;
+    }
+    if ((orders.length || deferredOrders) && (!converged || skippedCalls)) runError = '模拟计划未收敛，草稿未提交，请核实后重跑';
+    if ((orders.length || deferredOrders) && /^\s*(NO_ACTION|INSUFFICIENT_DATA)\b/.test(finalText)) runError = '模拟计划与最终结论冲突，草稿未提交';
+    if (failedOrders && !orders.length && !deferredOrders && request.kind === 'advice' && !/NO_ACTION|INSUFFICIENT_DATA/.test(finalText)) {
+      runError = '模拟订单均未通过校验，未写入模拟账户';
+    }
+    if (!runError && orders.length) {
+      try {
+        commitOrders(repo, settings.persona, orders);
+        finalText += `\n模拟账户已接收 ${orders.length} 条限价单，等待后续完整交易日收盘价；不涉及真实交易。`;
+      } catch (error) { runError = error instanceof Error ? error.message : String(error); }
+    }
+    if (deferredOrders) finalText += `\n${deferredOrders} 条模拟单待人工审批，尚未提交模拟账户。`;
+    if (failedOrders) finalText += `\n风险校验未通过 ${failedOrders} 次，以模拟账户实际记录为准。`;
+  }
+  if (runError && context.paper && context.paper.orders.length > initialOrders) {
+    finalText = `【本轮失败，模拟草稿未提交】\n${finalText}`;
+  }
+  if (skippedCalls > 0) finalText += `\n（本次有 ${skippedCalls} 次工具请求因限额或取消未执行，请核对实际结果。）`;
   const hitBudgetCap = !runError && !converged;
   const summary =
-    hitBudgetCap && finalText
+    stalled ? `${finalText}\n（工具连续两轮没有新结果，提前收尾。）` : hitBudgetCap && finalText
       ? `${finalText}\n\n（注：本次运行已用尽推理预算（${turns}/${maxTurns} 轮），结论由收尾作答给出，可能未完全收敛。）`
       : finalText;
 
@@ -805,7 +956,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
   });
 
   deps.logger.info(
-    `agent run ${runId} finished (${runError ? 'error' : 'done'}${cancelled ? ', cancelled' : ''}) after ${turns} turns, ${compactionCount} context compaction(s)`,
+    `agent run ${runId} finished (${runError ? 'error' : 'done'}${cancelled ? ', cancelled' : ''}) in ${Date.now() - Date.parse(startedAt)}ms after ${turns} turns, ${compactionCount} context compaction(s)`,
   );
 
   // 释放本次 run 的工具证据（接地校验已经用完了）。

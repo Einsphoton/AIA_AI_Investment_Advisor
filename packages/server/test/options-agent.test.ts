@@ -216,6 +216,7 @@ test('期权工具：三个工具都注册进 TOOLS，且风险等级与 kind �
   for (const name of ['list_option_chain', 'screen_option_candidates', 'create_option_advice']) {
     assert.ok(optionSchemas.includes(name), `option-advice 阶段应能看到 ${name}`);
   }
+  assert.ok(!optionSchemas.includes('create_advice'), '期权研究不能提交股票模拟单');
   const adviceSchemas = llmToolSchemas('advice', ['advice']).map((schema) => schema.function.name);
   assert.ok(!adviceSchemas.includes('create_option_advice'), 'create_option_advice 只应出现在期权阶段');
   // 写域仍是 'advice'：未授予 advice 写权限时工具本身会被 executeTool 拦掉。
@@ -634,7 +635,7 @@ test('optionMaxContracts：卖 Put 按现金、卖 Call 按持股，且不超过
   assert.equal(optionMaxContracts({ strategy: 'cash_secured_put', multiplier: 100, strike: 8, heldShares: 0, availableCash: 0 }), 0);
 });
 
-test('optionAdviceGoal：通过门槛就必须写建议，不得用买股门槛否决卖 Put，张数按 maxContracts 给足', () => {
+test('optionAdviceGoal：通过筛选不强制交易，担保上限不是目标', () => {
   const goal = optionAdviceGoal({
     personaLabel: '价值型',
     personaGuidance: '只在明显低估（安全边际 > 20%）时给出买入建议。',
@@ -645,11 +646,9 @@ test('optionAdviceGoal：通过门槛就必须写建议，不得用买股门槛�
     macroJson: '{}',
   });
   assert.ok(goal.includes('只做现金担保卖 Put'), '没有持股时必须明确只做卖 Put，而不是说「没有可分析的标的」');
-  assert.ok(goal.includes('投资性格里的估值门槛') && goal.includes('不得用来否决卖 Put'), '必须禁止用买股的估值门槛否决卖 Put');
-  assert.ok(goal.includes('只要有候选通过服务端门槛，就必须至少写入 1 条建议'), '有候选却 0 建议就是本次的故障');
-  assert.ok(goal.includes('不构成') && goal.includes('绝对金额小'), '必须堵住「每张权利金太小」这个不写的借口');
-  assert.ok(goal.includes('maxContracts'), '张数必须引用服务端算好的 maxContracts');
-  assert.ok(goal.includes('不要默认只卖 1 张'), '默认 1 张会把收入算小');
+  assert.match(goal, /允许零建议/);
+  assert.match(goal, /maxContracts 仅是担保上限/);
+  assert.doesNotMatch(goal, /必须至少写入|按担保物给足/);
   // 有持股时不再出现「只做现金担保卖 Put」的唯一路径说法。
   const covered = optionAdviceGoal({
     personaLabel: '价值型',

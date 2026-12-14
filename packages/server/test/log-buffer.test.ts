@@ -75,13 +75,11 @@ test('pushLogChunk：一次写多行、按级别过滤、超长行截断', () =>
 
 test('createLogStream：同时写 stdout 与环形缓冲（docker logs 不受影响）', async () => {
   clearLogBuffer();
-  const stream = createLogStream();
   const written: string[] = [];
-  const originalWrite = process.stdout.write.bind(process.stdout);
-  process.stdout.write = ((chunk: unknown) => {
+  const stream = createLogStream({ write: (chunk: unknown) => {
     written.push(String(chunk));
     return true;
-  }) as typeof process.stdout.write;
+  } });
   try {
     const line = '{"level":40,"time":1700000000000,"msg":"proxy probe failed"}\n';
     await new Promise<void>((resolve, reject) => {
@@ -94,7 +92,6 @@ test('createLogStream：同时写 stdout 与环形缓冲（docker logs 不受影
     assert.equal(typeof stream.flushSync, 'function');
     assert.equal(typeof stream.flush, 'function');
   } finally {
-    process.stdout.write = originalWrite;
     clearLogBuffer();
   }
 });
