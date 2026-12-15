@@ -238,7 +238,7 @@ export async function runCrisisAnalysis(context: PipelineContext): Promise<Agent
       ? `注意：当前综合风险分只有 ${snapshot.score}（${regimeLabel}），如果你要给出明显更高的危机概率，必须在正文里说明「为什么快照分数低但概率高」的依据。`
       : `当前综合风险分为 ${snapshot.score}（${regimeLabel}）。`,
     '要求：',
-    '1) 先用 get_crisis_indicators 复核快照（可传 refresh:true 强制重算）。下面的预取快照已是工具的真实返回，无需为了拿数字反复调用；若工具返回与下面不一致，以工具返回为准。',
+    '1) 使用下方服务端预取快照，不重复取数。只有缺少会改变判断的证据时才补查；快照缺失的指标请如实说明。',
     '2) 所有宏观数值 / 指标读数 / 指数点位只能来自快照或工具（get_macro / get_series / get_news / web_search）返回；快照里 value=null 的指标写「数据缺失：<指标>——<原因>」，绝不用 0 或记忆填充。',
     '3) 预测必须给 2-4 档情景（3/6/12 个月时间窗 + 概率，合计 1±0.1）、推演依据与失效条件；assessment 的 probability 与情景、分数同向。',
     '4) 应对措施 3-12 条，必须可执行、带量化目标（target）与触发条件（trigger）。能力边界：只支持买卖股票 / ETF / 场外基金，期权只能卖出（covered call / cash secured put）；**不能建议买入 Put、开空、加杠杆、融资融券或期货**。优先写：提高现金比例、单市场仓位上限、分批节奏、暂停定投、预算冻结、卖出高波动/高估值持仓、用已持有股票做覆盖式卖 Call。',

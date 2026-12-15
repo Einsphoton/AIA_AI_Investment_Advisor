@@ -52,8 +52,9 @@ for (const window of [16_384, 48_000]) test(`资产分批：${window} 窗口，3
     });
     assert.equal(run.status, 'done');
     assert.equal(macro, 1); assert.equal(reads, 37);
-    assert.ok(requests.length >= 4);
+    assert.ok(requests.length >= Math.ceil(37 / 3));
     const batches = requests.map(r => JSON.parse(r.goal.split('\n').at(-1)!));
+    assert.ok(batches.every(b => b.持仓明细.length <= 3));
     const rows = batches.flatMap(b => b.持仓明细);
     assert.deepEqual(rows.map(row => row.标的信息.id), repo.listAssets().map(a => a.id));
     assert.ok(rows.every(r => r.市场数据.quote.price === 100));
@@ -72,8 +73,9 @@ test('中间批失败保留失败状态，后批不覆盖组合简报，不漏�
     const result = await runAssetAnalysis(ctx, r => runs.push(r), {
       async collectMacro() { return {}; }, async collectInstrumentData() { return { data: {}, warnings: [] }; },
     });
-    assert.equal(requests.length, 3);
-    assert.deepEqual(runs.map(r => r.status), ['done', 'error', 'done']);
+    assert.equal(requests.length, 9);
+    assert.deepEqual(runs.filter(r => r.status === 'error').map(r => r.id), ['r2']);
+    assert.equal(runs.at(-1)!.status, 'done');
     assert.equal(result.status, 'error');
     assert.ok(requests.every(r => !r.allowWrites?.includes('briefing')));
     assert.equal(repo.getKv('dashboard.briefing'), undefined);

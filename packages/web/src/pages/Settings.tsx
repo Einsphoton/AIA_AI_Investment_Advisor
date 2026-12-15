@@ -347,7 +347,7 @@ export function SettingsPage() {
             </Field>
             <Field
               label="超时 timeoutMs（毫秒）"
-              hint="单次请求的最长等待时间。深度分析或思考模型建议 180000（3 分钟）以上；网络慢时先调大这个。"
+              hint="等待模型开始输出或继续输出的时间。分析任务持续收到流式输出时，单次请求最多可用两倍时间。默认 180000（3 分钟）。"
             >
               <Input inputMode="decimal" value={draft.timeoutMs} onChange={(event) => patch({ timeoutMs: event.target.value })} />
             </Field>

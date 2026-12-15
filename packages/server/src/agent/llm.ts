@@ -65,6 +65,8 @@ export interface ChatRequest {
   model?: string;
   temperature?: number;
   maxTokens?: number;
+  /** A research stream can use up to twice the timeout while producing tokens. */
+  allowActiveStream?: boolean;
   /** Called for every streamed content delta. */
   onDelta?: (delta: string) => void;
   /**
@@ -121,6 +123,10 @@ export const NOT_CONFIGURED_MESSAGE =
 /** P0-2: message + code used for every abort (client cancel / connection drop). */
 export const LLM_ABORTED_MESSAGE = '已取消（用户中断或连接断开）';
 export const LLM_ABORTED_CODE = 'LLM_ABORTED';
+
+export function isIncompleteFinish(reason?: string): boolean {
+  return reason === 'length' || reason === 'content_filter';
+}
 
 /** True for the "provider returned nothing usable" error (`LLM_EMPTY`). */
 export function isEmptyResponse(error: unknown): boolean {
@@ -340,24 +346,37 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
     readonly signal: AbortSignal;
     /** True when the *caller* aborted (as opposed to our own timeout). */
     externalAborted(): boolean;
-    timedOut(): boolean;
+    timeout(): 'request' | 'idle' | 'total' | null;
+    progress(): void;
+    finish(): void;
     dispose(): void;
   }
 
-  function createHttpScope(external?: AbortSignal): HttpScope {
+  function createHttpScope(external?: AbortSignal, allowActiveStream = false): HttpScope {
     const controller = new AbortController();
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
+    let timeout: ReturnType<HttpScope['timeout']> = null;
+    const deadline = Date.now() + config.timeoutMs * 2;
+    const expire = (kind: NonNullable<typeof timeout>): void => {
+      timeout = kind;
       controller.abort(new Error('timeout'));
-    }, config.timeoutMs);
+    };
+    let timer = setTimeout(() => expire('request'), config.timeoutMs);
     const onAbort = (): void => controller.abort(external?.reason);
     external?.addEventListener('abort', onAbort, { once: true });
     if (external?.aborted) controller.abort(external.reason);
     return {
       signal: controller.signal,
       externalAborted: () => external?.aborted === true,
-      timedOut: () => timedOut,
+      timeout: () => timeout,
+      progress: () => {
+        if (!allowActiveStream || controller.signal.aborted) return;
+        clearTimeout(timer);
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) expire('total');
+        else timer = setTimeout(() => expire(remaining <= config.timeoutMs ? 'total' : 'idle'),
+          Math.min(config.timeoutMs, remaining));
+      },
+      finish: () => clearTimeout(timer),
       dispose: () => {
         clearTimeout(timer);
         external?.removeEventListener('abort', onAbort);
@@ -367,9 +386,14 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
 
   /** Normalizes every aborted/failed request into a stable `LlmError`. */
   function toAbortError(error: unknown, scope: HttpScope): LlmError | null {
-    if (error instanceof LlmError) return error.code === LLM_ABORTED_CODE ? error : null;
     if (scope.externalAborted()) return new LlmError(LLM_ABORTED_MESSAGE, LLM_ABORTED_CODE);
-    if (scope.timedOut()) return new LlmError(`LLM 请求超时（${config.timeoutMs} ms）`, 'LLM_TIMEOUT');
+    const timeout = scope.timeout();
+    if (timeout) {
+      const detail = timeout === 'total' ? `流式生成达到总时限 ${config.timeoutMs * 2} ms` :
+        timeout === 'idle' ? `连续 ${config.timeoutMs} ms 无新输出` : `${config.timeoutMs} ms`;
+      return new LlmError(`LLM 请求超时（${detail}）`, 'LLM_TIMEOUT');
+    }
+    if (error instanceof LlmError) return error.code === LLM_ABORTED_CODE ? error : null;
     if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
       return new LlmError(LLM_ABORTED_MESSAGE, LLM_ABORTED_CODE);
     }
@@ -380,7 +404,7 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
   const RETRYABLE_STATUSES = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
 
   function isRetryable(error: unknown, scope: HttpScope): boolean {
-    if (scope.externalAborted() || scope.timedOut()) return false;
+    if (scope.externalAborted() || scope.timeout()) return false;
     if (error instanceof LlmError) {
       if (error.code === LLM_ABORTED_CODE) return false;
       if (typeof error.status === 'number') return RETRYABLE_STATUSES.has(error.status);
@@ -551,7 +575,7 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
     const tracker = createMetricsTracker(request.onMetrics, model);
 
     // One deadline for all transport retries, format negotiation and empty responses.
-    const scope = createHttpScope(request.signal);
+    const scope = createHttpScope(request.signal, request.allowActiveStream);
     const exchange = async (): Promise<ChatResult> => {
       const attempt = async (plain: boolean, messages: LlmMessage[]): Promise<ChatResult> => {
         const payload: Record<string, unknown> = {
@@ -672,69 +696,83 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
     let ended = false;
-    stream: for (;;) {
-      const { done, value } = await reader.read();
-      buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith(':')) continue;
-        if (!line.startsWith('data:')) continue;
-        const payloadText = line.slice(5).trim();
-        if (payloadText === '[DONE]') {
-          ended = true;
-          // Gateways may keep the socket open after the final SSE event.
-          void reader.cancel().catch(() => undefined);
-          break stream;
+    // Give the gateway a short window to send usage and [DONE] after its terminal choice.
+    let finishTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      stream: for (;;) {
+        const { done, value } = await reader.read();
+        buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line || line.startsWith(':')) continue;
+          if (!line.startsWith('data:')) continue;
+          const payloadText = line.slice(5).trim();
+          if (payloadText === '[DONE]') {
+            ended = true;
+            // Gateways may keep the socket open after the final SSE event.
+            void reader.cancel().catch(() => undefined);
+            break stream;
+          }
+          let chunk: StreamChunk;
+          try {
+            chunk = JSON.parse(payloadText) as StreamChunk;
+          } catch {
+            continue;
+          }
+          if (chunk.error?.message) throw new LlmError(`LLM 流式响应错误：${chunk.error.message}`, 'LLM_STREAM');
+          if (chunk.model) resolvedModel = chunk.model;
+          if (chunk.usage) {
+            promptTokens = chunk.usage.prompt_tokens ?? promptTokens;
+            completionTokens = chunk.usage.completion_tokens ?? completionTokens;
+            cachedTokens = cachedTokensFromUsage(chunk.usage) || cachedTokens;
+          }
+          const choice = chunk.choices?.[0];
+          if (!choice) continue;
+          if (choice.finish_reason) {
+            finishReason = choice.finish_reason;
+            scope.finish();
+            finishTimer ??= setTimeout(() => { void reader.cancel().catch(() => undefined); }, 1000);
+          }
+          const delta = choice.delta;
+          if (!delta) continue;
+          if (!finishReason && (delta.content || delta.reasoning_content || delta.tool_calls?.some(call =>
+            call.function?.name || call.function?.arguments))) scope.progress();
+          // Thinking models stream the trace before any content: it counts as the
+          // first token for TTFT, and must be kept so the next tool-loop turn can
+          // hand it back (see `LlmMessage.reasoning_content`).
+          if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
+            tracker.firstToken(resolvedModel);
+            reasoning += delta.reasoning_content;
+          }
+          if (typeof delta.content === 'string' && delta.content.length > 0) {
+            // TTFT: measured on the first token of this request, not on headers.
+            tracker.firstToken(resolvedModel);
+            content += delta.content;
+            request.onDelta?.(delta.content);
+          }
+          if ((delta.tool_calls?.length ?? 0) > 0) tracker.firstToken(resolvedModel);
+          for (const call of delta.tool_calls ?? []) {
+            const index = call.index ?? toolAcc.size;
+            const current = toolAcc.get(index) ?? { id: '', name: '', args: '' };
+            if (call.id) current.id = call.id;
+            if (call.function?.name) current.name += call.function.name;
+            if (call.function?.arguments) current.args += call.function.arguments;
+            toolAcc.set(index, current);
+          }
         }
-        let chunk: StreamChunk;
-        try {
-          chunk = JSON.parse(payloadText) as StreamChunk;
-        } catch {
-          continue;
-        }
-        if (chunk.error?.message) throw new LlmError(`LLM 流式响应错误：${chunk.error.message}`, 'LLM_STREAM');
-        if (chunk.model) resolvedModel = chunk.model;
-        if (chunk.usage) {
-          promptTokens = chunk.usage.prompt_tokens ?? promptTokens;
-          completionTokens = chunk.usage.completion_tokens ?? completionTokens;
-          cachedTokens = cachedTokensFromUsage(chunk.usage) || cachedTokens;
-        }
-        const choice = chunk.choices?.[0];
-        if (!choice) continue;
-        if (choice.finish_reason) finishReason = choice.finish_reason;
-        const delta = choice.delta;
-        if (!delta) continue;
-        // Thinking models stream the trace before any content: it counts as the
-        // first token for TTFT, and must be kept so the next tool-loop turn can
-        // hand it back (see `LlmMessage.reasoning_content`).
-        if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
-          tracker.firstToken(resolvedModel);
-          reasoning += delta.reasoning_content;
-        }
-        if (typeof delta.content === 'string' && delta.content.length > 0) {
-          // TTFT: measured on the first token of this request, not on headers.
-          tracker.firstToken(resolvedModel);
-          content += delta.content;
-          request.onDelta?.(delta.content);
-        }
-        if ((delta.tool_calls?.length ?? 0) > 0) tracker.firstToken(resolvedModel);
-        for (const call of delta.tool_calls ?? []) {
-          const index = call.index ?? toolAcc.size;
-          const current = toolAcc.get(index) ?? { id: '', name: '', args: '' };
-          if (call.id) current.id = call.id;
-          if (call.function?.name) current.name += call.function.name;
-          if (call.function?.arguments) current.args += call.function.arguments;
-          toolAcc.set(index, current);
-        }
+        if (done) break;
       }
-      if (done) break;
+    } catch (error) {
+      if (!finishReason || scope.signal.aborted || error instanceof LlmError) throw error;
+    } finally {
+      clearTimeout(finishTimer);
     }
 
     // A clean TCP EOF alone is not a completion: proxy timeouts can leave valid-looking
     // partial prose or function arguments. A finish reason or [DONE] is sufficient.
-    if (!ended && !finishReason && (content.trim() || toolAcc.size)) {
+    if (!ended && !finishReason && (content.trim() || reasoning || toolAcc.size)) {
       throw new LlmError('LLM 流式连接提前中断，未收到结束标记', 'LLM_STREAM');
     }
     const toolCalls: LlmToolCall[] = [...toolAcc.entries()]
@@ -746,7 +784,9 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
         function: { name: value.name, arguments: value.args || '{}' },
       }));
 
-    if (content.trim().length === 0 && toolCalls.length === 0) throw new LlmError('LLM 返回了空响应', 'LLM_EMPTY');
+    if (!content.trim() && !toolCalls.length && !isIncompleteFinish(finishReason)) {
+      throw new LlmError('LLM 返回了空响应', 'LLM_EMPTY');
+    }
     const metrics = tracker.done({ model: resolvedModel, promptTokens, completionTokens, cachedTokens });
     return {
       content,
@@ -791,7 +831,9 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
     // the loop then reported it as「达到最大推理轮次」 (production: an
     // auto-resumed run was blamed for a turn cap after its only turn came back
     // empty through the non-streaming fallback).
-    if (content.trim().length === 0 && toolCalls.length === 0) throw new LlmError('LLM 返回了空响应', 'LLM_EMPTY');
+    if (!content.trim() && !toolCalls.length && !isIncompleteFinish(choice?.finish_reason)) {
+      throw new LlmError('LLM 返回了空响应', 'LLM_EMPTY');
+    }
     if (content) request.onDelta?.(content);
     const promptTokens = json.usage?.prompt_tokens ?? 0;
     const completionTokens = json.usage?.completion_tokens ?? 0;

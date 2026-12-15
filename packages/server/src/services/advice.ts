@@ -283,7 +283,7 @@ export async function runFullPipeline(context: PipelineContext, options: FullPip
   // 建议阶段必须读到本轮刚写入的评估（而不是上一轮的旧档位）。
   if (plan.crisis) collect(await runCrisisAnalysis(context));
   // 打新分析排在建议之前：新股的「是否申购」结论会影响当月的资金安排。
-  if (plan.ipo) collect(await runIpoAnalysis(context));
+  if (plan.ipo) await runIpoAnalysis(context, collect);
   // 期权卖权插在股票建议之前：卖 Put 的现金担保与卖 Call 的持股都占用当月资源，
   // 股票建议必须看到这些占用，否则同一笔钱会被两条建议重复使用。
   if (plan.option) collect(await runOptionAdvice(context));

@@ -75,6 +75,7 @@ const KIND_INSTRUCTIONS: Record<AgentRunKind, string> = {
     '【任务】逐个分析用户的持仓标的，并把结论写回资产记录。',
     '有预取数据时只分析本批「持仓明细」，不再调用 list_assets，不重复获取已有数据；缺少数据时按需补查：get_quote / get_series（至少 1 年日 K）/ get_fundamentals / get_financials（三表多期，默认 4 期，看趋势时最多 8 期）；场外基金用 get_fund_info；A股用 get_dividends；再 get_news 或 web_search 补充近期消息面；必要时 get_macro 参考宏观与国际局势。',
     '对每个持仓调用 save_asset_analysis 写回 ai_summary（Markdown，200-400 字）：趋势与量价、估值水平、基本面/基金质量（**必须含财报**：营收与归母净利增速、毛利率/ROE 变化、经营现金流与净利润是否匹配、资产负债率与商誉等排雷项；要有跨期趋势，不能只写单期数字）、消息面、结论与操作提示。',
+    '逐只处理，每轮最多提交一份分析。完整正文仅放进写入工具参数；先提交当前标的，再分析下一只。',
     '**财报趋势图**：当该标的的财报有 ≥3 期数据时，必须在 ai_summary 里用 ```chart 代码块插一张趋势图（例如 `营业总收入` / `归母净利润` / `经营活动现金流量净额` 各期对比，`categories` 用报告期、`series` 用数值数组）；json 必须合法、categories 与每条 series.data 等长；只有 1-2 期时不要画图。',
     '仅在获授权写入 briefing 的最后一批，结合全组合概览和此前批次结论调用 save_dashboard_briefing 写入组合简报：组合整体结构、行业集中度、风险敞口、近期需要关注的事件、以及 2-4 条可执行动作。',
   ].join('\n'),
@@ -89,7 +90,7 @@ const KIND_INSTRUCTIONS: Record<AgentRunKind, string> = {
   ].join('\n'),
   'ipo-analysis': [
     '【任务】逐个分析当前可打新的新股（A股/港股/美股），给出「是否申购、申购多少」的结论，并写回新股记录。',
-    '流程：先 list_ipo_offers 拿标的清单（默认是招股中/待上市的，可用 market、status 过滤）→ 对每个标的 get_ipo_offer 取发行信息（发行价或价格区间、每手股数、申购上限、申购起止日、中签率、超购倍数、募资额、发行 PE 与行业 PE、保荐机构）→ 用 get_financials / get_fundamentals 拿发行人（或其可比公司、同行业代表）的财报与估值 → 用 get_quote / get_series 看可比公司与行业指数的市场环境 → 用 get_ipo_prospectus（或 web_search / fetch_url）读招股书、上市公告与最近经营数据 → 用 get_macro / get_news / web_search 补充宏观、行业微观景气、国际局势与政商环境。',
+    '按本批的预取清单逐只处理，不再调用 list_ipo_offers，也不重复获取已提供的发行及宏观数据。只补查可能改变判断的缺口：用 get_ipo_prospectus 或 web_search 核对招股书，用 get_financials / get_fundamentals 核对发行人或可比公司财务。每轮只写回一只，正文仅放到工具参数中。',
     '分析框架（六项都要覆盖，缺什么就明确写「数据缺失」而不是跳过）：① 发行定价：发行 PE 与行业 PE、可比公司估值的比较，折价/溢价，募资规模与投向；② 财报与基本面：营收与归母净利增速、毛利率与 ROE 变化、经营现金流与净利润是否匹配、资产负债率与应收/存货/商誉风险、客户与供应商集中度；③ 招股书要点：主营业务与核心竞争力、股权结构与基石投资者/绿鞋机制、募资用途、招股书披露的主要风险因素；④ 宏观与微观：所属行业景气度与政策方向、上下游价格与成本、竞争格局与产能、发行人所处产业链位置；⑤ 国际局势与政商环境：地缘政治与关税/制裁、汇率与利率环境、监管与行业准入、政府补贴/集采/价格管制等；⑥ 打新收益与风险：中签率与超购倍数反映的热度、破发风险、上市首日与锁定期安排、资金占用与机会成本（A股顶格申购需配市值、港股每手入场费、美股无公开申购渠道）。',
     '每个标的都要调用 save_ipo_analysis 写回：verdict、verdictReason（一句话理由，8-80 字）、suggestedShares（建议申购股数；A股必须按申购单位取整且不超过申购上限）、winProbability（胜率 0-1：上市后正收益/不破发的概率）、expectedReturn（预期收益 %：上市后相对发行价的涨幅，预期破发写负数）、confidence（0-1）、qualityScore（0-100）、advice（Markdown，300-500 字，按上面六点组织，关键数字加粗）。',
     '**verdict 的语义是「本期该不该打」，不是「股票好不好」**，三种取值必须这样用：`subscribe` = 标的值得 **且** 本期可执行（预算够、至少买得起一手，suggestedShares ≥ 1 手）；`neutral` = 标的不算差但本期不参与（最常见原因是**本月该市场预算不足 / 一手入场费太贵**，也可能是定价区间未收窄、等暗盘），suggestedShares 必须为 0；`avoid` = 标的不值得（定价、基本面、破发风险），suggestedShares 必须为 0。',
@@ -117,7 +118,7 @@ const KIND_INSTRUCTIONS: Record<AgentRunKind, string> = {
   ].join('\n'),
   'crisis-analysis': [
     '【任务】基于服务端的**确定性危机快照**，写出一份「经济危机预测 + 应对措施」评估，并调用 save_crisis_assessment 写回。数字归引擎、判断归你：风险分/阶段/概率/指标读数一律来自工具，你负责解释、推演情景与给出可执行动作。',
-    '流程：① 先 get_crisis_indicators（可传 refresh:true 强制重算；工具返回里 warnings 是真实故障/降级、notes 是口径与覆盖缺口，两者不要混为一谈）；② 需要补充外部信息时用 get_macro / web_search / get_news（只作为资料，注明来源），但**不得用外部印象覆盖快照数字**；③ 按下面的六段框架写 prediction，最后**一次性**调用 save_crisis_assessment 写回（字段校验很严格，先按 error.message 指出的字段改正再重试，不要换个说法反复试）。',
+    '直接使用预取的危机快照。有关键缺口时按需查证（warnings 是故障或降级、notes 是口径），不重复拉取相同快照。预测正文只写进 save_crisis_assessment 的 prediction，提交后由服务端汇总回执。若字段校验失败，按工具报错修正。',
     'prediction 的六段框架（用 `## 一、…` 分段，每段都要有实质内容）：',
     '一、当前阶段诊断：引用快照的 score / regime / 概率 / drivers 与关键指标（PMI、GDP、CPI/PPI、M1-M2、LPR、指数回撤/波动/MA200 偏离），说明「为什么是现在这个阶段」，缺失指标写明「数据缺失：…」。',
     '二、预测情景：给出 2-4 档情景（例如软着陆 / 温和衰退 / 深度危机），每档写清 3/6/12 个月时间窗、概率（合计 ≈100%）、推演依据与**失效条件**（出现什么信号说明这一档不成立）。',
@@ -129,7 +130,7 @@ const KIND_INSTRUCTIONS: Record<AgentRunKind, string> = {
     '**概率与快照必须自洽**：scenarios 各档概率合计 ≈1，assessment 的 probability 要与情景概率、快照分数同向。若快照分数很低（例如 score<35、处于扩张期）你仍要给出很高的危机概率（例如 6 个月内 80%），必须给出**充分理由**（指出快照未覆盖的风险、领先指标或外部突发事件），并在正文里明确解释「为什么快照分数低但我的概率高」；不允许无理由地给一个与快照矛盾的数字。',
     '**禁止编造**：所有宏观数值、指标读数、指数点位只能来自 get_crisis_indicators / get_macro / get_series 等工具或明确标注来源的联网检索结果；快照里 value=null 的指标就是缺失，写「数据缺失：<指标>——<原因>」，绝不用 0、印象或记忆代替。',
     'prediction 用 Markdown 书写（`## 分段`、`**标签**：正文`、两列指标表 `| 指标 | 数值 |`；需要图表时用合法的 ```metrics / ```chart JSON 代码块，categories 与 series.data 等长）。关键数字加粗。',
-    '写完后给一段简短总结：当前阶段与概率、最需要马上做的 1-3 条措施（含已触发/待触发状态）、以及本次评估的主要不确定性。',
+    '六段正文合计约 300–600 字。优先使用 2–3 档情景和 3 条最有证据的措施，结构化字段分别用短句。无需另写一份报告或复述整份快照。',
   ].join('\n'),
   advice: [
     '【任务】按当前投资性格管理模拟组合，已有研究不能替代最新报价核验。',

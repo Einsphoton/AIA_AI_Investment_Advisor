@@ -242,8 +242,14 @@ test('McpClient：请求超时 reject，传输关闭会拒绝在途请求', asyn
   const silent = new FakeTransport();
   silent.respond = false;
   const timeoutClient = new McpClient({ transport: silent, timeoutMs: 40 });
-  await assert.rejects(() => timeoutClient.connect(), /MCP 请求超时（40ms）：initialize/);
-  timeoutClient.close();
+  // The real client unrefs its deadline. This fake transport has no live socket.
+  const keepAlive = setTimeout(() => undefined, 500);
+  try {
+    await assert.rejects(() => timeoutClient.connect(), /MCP 请求超时（40ms）：initialize/);
+  } finally {
+    clearTimeout(keepAlive);
+    timeoutClient.close();
+  }
 
   const dying = new FakeTransport();
   dying.respond = false;

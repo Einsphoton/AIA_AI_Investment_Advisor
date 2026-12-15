@@ -20,12 +20,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { AGENT_MAX_TURNS, type AgentEvent } from '@aia/shared';
+import { AGENT_MAX_TURNS, CRISIS_THRESHOLDS, type AgentEvent } from '@aia/shared';
 
 import { createRepo } from '../src/db/repo.js';
 import { runAgent } from '../src/agent/loop.js';
+import { createAgent } from '../src/agent/runtime.js';
 import { countMessagesTokens } from '../src/agent/context.js';
-import type { LlmMessage, LlmToolSchema } from '../src/agent/llm.js';
+import { createLlmClient, type LlmMessage, type LlmToolSchema } from '../src/agent/llm.js';
+import { clearHttpCache } from '../src/datasources/http.js';
+import { runFullPipeline } from '../src/services/advice.js';
+import { CRISIS_SNAPSHOT_KV_KEY } from '../src/services/crisis.js';
+import { refreshIpoOffers } from '../src/services/ipo.js';
 import type { AgentDeps, LoggerLike } from '../src/types/agent.js';
 import type { Repo } from '../src/types/repo.js';
 
@@ -404,7 +409,7 @@ test('SSE 连接中途关闭时不能把半句当成最终答复', async () => {
     repo.saveSettings({ persona: 'value' });
     const retry = await runAgent(deps, { kind: 'advice', title: '跨性格续跑', goal: '', resumeRunId: run.id });
     assert.match(retry.error!, /投资性格已变更/);
-    assert.equal(fake.requests(), 1);
+    assert.equal(fake.requests(), 2, '断流恢复仅重试一次，跨性格续跑不再请求模型');
   } finally { await fake.stop(); closeAndRemove(repo, dir); }
 });
 
@@ -496,6 +501,165 @@ test('分批写回：漏项仅提醒一次，续跑按回执补齐，不重复�
     assert.equal(resumed.status, 'done', String(resumed.error));
     assert.equal(repo.getAsset('aa')!.aiSummary, '分析-1-aa');
     assert.equal(repo.getAsset('bb')!.aiSummary, '分析-4-bb');
-    assert.equal(fake.requests(), 5);
+    assert.equal(fake.requests(), 4, '剩余持仓写回后直接结束该批');
   } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+test('16 项持仓的全量研究从截断、无正文的 length 和请求超时恢复，再进入模拟决策', { timeout: 20_000 }, async () => {
+  const recovered = new Set<string>();
+  let issuedTruncatedWrite = false;
+  let assetTimeout = false;
+  let ipoTimeout = false;
+  let crisisLength = false;
+  const retryBatchSizes: number[] = [];
+  const lengthRetryBudgets: number[] = [];
+  const fake = await startFakeLlm(({ body, requestNo }, res) => {
+    const messages = body.messages as LlmMessage[];
+    const tools = (body.tools as LlmToolSchema[]).map(tool => tool.function.name);
+    const goal = messages[1]!.content!;
+    const claimed = (tool: string) => new Set(messages.filter(m => m.role === 'tool' && m.name === tool)
+      .map(m => JSON.parse(m.content!)).map(receipt => receipt.assetId ?? receipt.id));
+    const send = (name: string, args: unknown, finish_reason = 'tool_calls') => {
+      const tool_calls = [{ id: `call-${requestNo}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }];
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { tool_calls }, finish_reason }] }));
+    };
+    if (tools.includes('save_asset_analysis')) {
+      const batch = JSON.parse(goal.split('\n').at(-1)!);
+      const done = claimed('save_asset_analysis');
+      const next = batch.持仓明细.find((row: { 标的信息: { id: string } }) => !done.has(row.标的信息.id));
+      if (!next) return send('save_dashboard_briefing', { text: '本轮组合简报' });
+      const assetId = next.标的信息.id;
+      if (!issuedTruncatedWrite) {
+        issuedTruncatedWrite = true;
+        return send('save_asset_analysis', { assetId, summary: '截断内容不应入库' }, 'length');
+      }
+      if (!assetTimeout && done.size === 1) {
+        assetTimeout = true;
+        sseHeaders(res);
+        return;
+      }
+      if (messages.at(-1)?.content?.includes('【恢复推理】')) {
+        recovered.add('asset');
+        retryBatchSizes.push(batch.持仓明细.length);
+        if (!assetTimeout) lengthRetryBudgets.push(Number(body.max_tokens));
+      }
+      return send('save_asset_analysis', { assetId, summary: `本轮已完成 ${assetId}` });
+    }
+    if (tools.includes('save_crisis_assessment')) {
+      if (!crisisLength) {
+        crisisLength = true;
+        sseHeaders(res);
+        return res.end('data: {"choices":[{"delta":{"reasoning_content":"思考中"},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n');
+      }
+      if (messages.at(-1)?.content?.includes('【恢复推理】')) {
+        recovered.add('crisis');
+        lengthRetryBudgets.push(Number(body.max_tokens));
+      }
+      const prediction = ['当前阶段诊断', '预测情景', '传导路径', '组合冲击', '应对措施', '复审与失效条件']
+        .map(section => `## ${section}\n现有快照覆盖有限，评估需结合组合敞口；保留现金缓冲并在下一期数据发布后复核同口径指标。`)
+        .join('\n');
+      return send('save_crisis_assessment', {
+        title: '组合风险与经济情景评估', prediction, probability: 0.35, confidence: 0.6,
+        scenarios: [
+          { label: '放缓', probability: 0.65, description: '需求企稳', portfolioImpact: '持仓波动温和' },
+          { label: '衰退', probability: 0.35, description: '盈利下修', portfolioImpact: '持仓回撤增加' },
+        ],
+        transmission: ['需求下滑导致盈利承压'],
+        measures: ['现金比例', '分批调仓', '定期复审'].map(label => ({
+          category: 'cash', priority: 2, title: `关注${label}`, action: '每周按固定时点核对持仓变化',
+          rationale: '持仓较集中，需跟踪下行风险', target: '现金比例至少20%', guardrail: '不动用生活费',
+          trigger: { kind: 'manual' },
+        })),
+      });
+    }
+    if (tools.includes('save_ipo_analysis')) {
+      if (!ipoTimeout) {
+        ipoTimeout = true;
+        return sseHeaders(res);
+      }
+      const { 新股明细 } = JSON.parse(goal.split('\n').at(-1)!);
+      if (messages.at(-1)?.content?.includes('【恢复推理】')) {
+        recovered.add('ipo');
+        retryBatchSizes.push(新股明细.length);
+      }
+      const done = claimed('save_ipo_analysis');
+      const id = 新股明细.find((row: { id: string }) => !done.has(row.id))?.id;
+      return send('save_ipo_analysis', {
+        id, verdict: 'avoid', verdictReason: '发行估值偏高且数据不足，等待上市后复核',
+        advice: '预计胜率 40%，预期收益 -5%。发行估值偏高，现金流和近期同类新股数据缺失，结论为估算。',
+        winProbability: 0.4, expectedReturn: -5, suggestedShares: 0,
+      });
+    }
+    return writeTextTurn(res, 'NO_ACTION 暂无满足模拟条件的标的。');
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  const fetch = globalThis.fetch;
+  const events: AgentEvent[] = [];
+  try {
+    repo.saveSettings({ llm: { timeoutMs: 250, maxTokens: 16_384 } });
+    const now = new Date().toISOString();
+    for (let i = 0; i < 16; i++) {
+      const assetId = `asset-${i}`;
+      repo.createAsset({ id: assetId, name: assetId, code: String(600000 + i), market: 'CN', type: 'stock',
+        currency: 'CNY', source: 'manual', note: '', price: 10, priceAt: now, prevClose: 10, dayChangePct: 0, spark: [], createdAt: now });
+      repo.addTransaction({ id: `txn-${i}`, assetId, kind: 'buy', shares: 100, price: 10, fee: 0,
+        tradeDate: '2026-01-01', note: '', source: 'manual', createdAt: now });
+    }
+    repo.setKv(CRISIS_SNAPSHOT_KV_KEY, JSON.stringify({ at: Date.now(), snapshot: {
+      asOf: now, score: 40, regime: 'slowdown', probability: 0.35, horizonMonths: 6, drivers: [],
+      signals: [], indices: [], thresholds: CRISIS_THRESHOLDS, warnings: [], notes: [],
+    } }));
+    await refreshIpoOffers(repo, { collect: async () => ({
+      offers: Array.from({ length: 3 }, (_, i) => ({
+        code: `00130${i}`, subscribeCode: `00130${i}`, name: `招股${i}`, market: 'CN' as const, currency: 'CNY' as const,
+        source: 'eastmoney-ipo' as const, issuePrice: 10, lotSize: 500, maxShares: 10000,
+        subscribeStart: '2099-01-01', subscribeEnd: '2099-01-02', exchange: '', board: '', priceLow: 0, priceHigh: 0,
+        allotmentDate: null, listingDate: null, issueShares: 0, raiseAmount: 0, issuePe: 0, industryPe: 0,
+        winningRate: 0, oversubscribe: 0, sponsor: '', industry: '', prospectusUrl: '',
+      })), sources: [], warnings: [], byMarket: [],
+    }) });
+    clearHttpCache();
+    globalThis.fetch = (input, init) => String(input).startsWith(fake.baseUrl)
+      ? fetch(input, init) : Promise.resolve(Response.json({}));
+    const run = await runFullPipeline({ repo, agent: createAgent(deps), logger: deps.logger, sink: e => events.push(e) },
+      { skipWatchlist: true, skipOption: true });
+    assert.equal(run.kind, 'advice');
+    assert.equal(run.status, 'done');
+    assert.deepEqual([...recovered].sort(), ['asset', 'crisis', 'ipo']);
+    assert.deepEqual(retryBatchSizes, [1, 1, 1]);
+    assert.deepEqual(lengthRetryBudgets, [16_384, 16_384]);
+    assert.ok(assetTimeout);
+    assert.ok(repo.listAssets().every(a => a.aiSummary === `本轮已完成 ${a.id}`));
+    assert.ok(repo.listIpoOffers({}).every(ipo => ipo.adviceRunId));
+    assert.equal(repo.listCrisisAssessments({}).length, 1);
+    assert.equal(events.filter(e => e.type === 'tool-result' && e.name === 'save_asset_analysis' && e.ok).length, 16);
+    assert.equal(events.filter(e => e.type === 'error').length, 0);
+  } finally {
+    globalThis.fetch = fetch;
+    clearHttpCache();
+    await fake.stop();
+    closeAndRemove(repo, dir);
+  }
+});
+
+test('持续收到有效 token 可跨过空闲超时，终止帧没有 DONE 也能结束', { timeout: 5_000 }, async () => {
+  const fake = await startFakeLlm((_, res) => {
+    sseHeaders(res);
+    let count = 0;
+    const timer = setInterval(() => {
+      if (++count < 5) res.write('data: {"choices":[{"delta":{"content":"有"}}]}\n\n');
+      else {
+        res.write('data: {"choices":[{"delta":{"content":"结论"},"finish_reason":"stop"}]}\n\n');
+        clearInterval(timer);
+      }
+    }, 90);
+    res.once('close', () => clearInterval(timer));
+  });
+  try {
+    const client = createLlmClient({ baseUrl: fake.baseUrl, apiKey: 'test', timeoutMs: 330 });
+    const result = await client.chat({ messages: [{ role: 'user', content: '分析' }], allowActiveStream: true });
+    assert.equal(result.content, '有有有有结论');
+    assert.ok(result.latencyMs > 330);
+  } finally { await fake.stop(); }
 });
