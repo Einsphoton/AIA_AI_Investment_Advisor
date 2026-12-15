@@ -49,13 +49,14 @@ import {
 } from '@aia/shared';
 import type { AgentDeps, AgentRunRequest, EventSink } from '../types/agent.js';
 import type { RunMessageRow, RunRow } from '../types/models.js';
-import { createLlmClient, isIncompleteFinish, LlmError, NOT_CONFIGURED_MESSAGE, type LlmClient, type LlmMessage, type LlmToolSchema } from './llm.js';
+import { createLlmClient, isIncompleteFinish, LlmError, NOT_CONFIGURED_MESSAGE, type ChatRequest, type LlmClient, type LlmMessage } from './llm.js';
 import { commitOrders, readBook } from '../services/paper.js';
 import { compactContext } from './context.js';
 import { clearToolEvidence } from './evidence.js';
 import { outputBudget, requestFrame } from './request-budget.js';
 import { executeTool, riskOfTool, type AllowWrite, type ToolContext } from './tools.js';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 const DEFAULT_WRITES: Record<string, AllowWrite[]> = {
   'asset-analysis': ['asset', 'briefing'],
@@ -92,6 +93,9 @@ const WRAP_UP_INSTRUCTION = [
   '请立刻基于上文已经拿到的工具结果与已完成的分析，直接输出最终结论（Markdown）。',
   '还有数据缺口就写「数据缺失：…」与原因，不要编造数字，也不要重复此前的分析过程或调用任何工具。',
 ].join('\n');
+const PAPER_DECISION_TOOLS = new Set(['get_quote', 'create_advice']);
+const PAPER_DRAFT_CONFIRMATION = 'CONFIRM_DRAFTS';
+const OVERLOAD_COOLDOWN_MS = 20_000;
 
 interface RunSettings {
   persona: typeof DEFAULT_PERSONA;
@@ -520,6 +524,31 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
   let streamedText = '';
   const isAborted = (): boolean => request.signal?.aborted === true;
   const research = request.kind !== 'chat' && request.kind !== 'custom';
+  const paperDecision = request.kind === 'advice' && !!context.paper;
+  const draftOrders = () => context.paper?.orders.slice(initialOrders) ?? [];
+  let overloadRetried = false;
+  // The HTTP client has already tried short retries. Give a busy provider one
+  // longer cooldown without consuming a model turn or replaying any tool calls.
+  const chatWithCooldown = async (chat: ChatRequest) => {
+    try {
+      return await client.chat(chat);
+    } catch (error) {
+      if (!research || overloadRetried || isAborted() || !(error instanceof LlmError) ||
+          (error.status !== 429 && error.status !== 503)) throw error;
+      overloadRetried = true;
+      const wait = error.retryAfterMs ?? OVERLOAD_COOLDOWN_MS;
+      const step = addStep('等待模型服务恢复', `HTTP ${error.status}；保留本轮上下文与此前工具结果，${Math.ceil(wait / 1_000)} 秒后重试一次。`);
+      deps.logger.warn(`run ${runId}: HTTP ${error.status} after transport retries; waiting ${wait}ms before retrying the same turn`);
+      try {
+        await sleep(wait, undefined, { signal: request.signal });
+      } catch (abort) {
+        finishStep(step, 'error', CANCELLED_MESSAGE);
+        throw abort;
+      }
+      finishStep(step, 'done', '等待结束，恢复当前推理请求。');
+      return client.chat(chat);
+    }
+  };
   const recoveryReasons = new Set<string>();
   let recoveries = 0;
   let recoveryInstruction = '';
@@ -544,18 +573,21 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
 
   const batchComplete = (): boolean => trackedBatch && !pendingItems.size &&
     (!allowWrites.has('briefing') || receipts.has('save_dashboard_briefing'));
-  const inferenceMessages = (): LlmMessage[] => {
-    if (!recoveryInstruction) return messages;
+  const inferenceMessages = (decisionTurn: boolean): LlmMessage[] => {
+    if (!recoveryInstruction && !decisionTurn) return messages;
     const scoped = [...messages];
     const focus = pendingItems.values().next().value;
     const index = scoped.findIndex(message => message.role === 'user');
     const goal = scoped[index]?.content;
-    if (focus && batchPayload && goal) {
+    if (recoveryInstruction && focus && batchPayload && goal) {
       const data = { ...batchPayload, [rowsField]: [batchRows.get(focus)] };
       if (batchTool === 'save_asset_analysis') data.持仓数量 = 1;
       scoped[index] = { role: 'user', content: `${goal.slice(0, goal.lastIndexOf('\n'))}\n${JSON.stringify(data)}` };
     }
-    scoped.push({ role: 'user', content: recoveryInstruction });
+    const decisionInstruction = decisionTurn
+      ? '【模拟决策收尾】停止扩大研究范围。只为拟下单标的补核报价，用 create_advice 暂存通过风控的订单，或按工具回执修正数量；已有草稿勿重复。无合适机会写 NO_ACTION，证据不足写 INSUFFICIENT_DATA。'
+      : '';
+    scoped.push({ role: 'user', content: [recoveryInstruction, decisionInstruction].filter(Boolean).join('\n') });
     return scoped;
   };
   try {
@@ -580,10 +612,11 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
         label: `第 ${turns}/${maxTurns} 轮推理`,
       });
 
-      const activeTools: LlmToolSchema[] = allTools;
+      const decisionTurn = paperDecision && maxTurns - turns < Math.min(3, Math.floor(maxTurns / 2));
+      const activeTools = decisionTurn ? allTools.filter(tool => PAPER_DECISION_TOOLS.has(tool.function.name)) : allTools;
 
       // P0-1: deterministic compaction right before the request goes out.
-      const framed = inferenceMessages();
+      const framed = inferenceMessages(decisionTurn);
       // After a length cutoff, the smaller task may leave room for more of the
       // configured output allowance than the usual quarter-window reserve.
       let turnOutput = recoveryReasons.has('length') ? Math.min(llmConfig.maxTokens, llmConfig.contextTokens) : reserve;
@@ -630,7 +663,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
 
       let result;
       try {
-        result = await client.chat({
+        result = await chatWithCooldown({
           maxTokens: turnOutput,
           allowActiveStream: research,
           messages: compacted.messages,
@@ -734,6 +767,10 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
         call: (typeof calls)[number],
       ): Promise<{ call: (typeof calls)[number]; content: string } | null> => {
         const name = call.function.name;
+        if (decisionTurn && !activeTools.some(tool => tool.function.name === name)) {
+          if (riskOfTool(name) === 'write') skippedCalls += 1;
+          return { call, content: '[未执行] 已进入模拟决策收尾，仅可核实报价或暂存模拟单。' };
+        }
         const rawArgs = call.function.arguments ?? '{}';
         let parsedArgs: unknown = {};
         try {
@@ -963,19 +1000,27 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
    * 正常收敛的运行完全不受影响。
    */
   const wrapUp = async (): Promise<string> => {
+    const orders = paperDecision && !stalled && !skippedCalls ? draftOrders() : [];
+    const confirmDrafts = orders.length > 0;
     const step = addStep(
-      '收尾作答',
-      `推理预算已用尽（第 ${turns}/${maxTurns} 轮）且没有正文：追加 1 次不带工具的总结调用`,
+      confirmDrafts ? '确认模拟草稿' : '收尾作答',
+      confirmDrafts ? `复核 ${orders.length} 条已通过校验的草稿；确认后将在事务中重新校验并提交。`
+        : `推理预算已用尽（第 ${turns}/${maxTurns} 轮）且没有正文：追加 1 次不带工具的总结调用`,
     );
-    push({ role: 'user', content: WRAP_UP_INSTRUCTION });
+    push({ role: 'user', content: confirmDrafts ? [
+      '【确认模拟草稿】不能再调用工具、修改或新增订单。以下清单是本轮通过服务器校验的全部模拟草稿；同时检查是否存在尚未解决的计划冲突。',
+      `只有同意按原样提交清单中的全部草稿时，才回复完整一行 ${PAPER_DRAFT_CONFIRMATION}，不要附加正文、Markdown 或其他内容。否则直接说明不能提交的原因。`,
+      JSON.stringify(orders.map(({ market, type, code, action, shares, limit, reason }) => ({ market, type, code, action, shares, limit, reason }))),
+    ].join('\n') : WRAP_UP_INSTRUCTION });
     try {
       const compacted = compactContext(messages, compactOptions);
       if (compacted.overflowTokens) throw new Error('收尾上下文超预算，请缩小任务范围');
-      const result = await client.chat({
+      const result = await chatWithCooldown({
         maxTokens: reserve,
+        allowActiveStream: research,
         messages: compacted.messages,
         signal: request.signal,
-        onDelta: (delta) => {
+        onDelta: confirmDrafts ? undefined : (delta) => {
           streamedText += delta;
           safeEmit(request.sink, { type: 'text', runId, delta });
         },
@@ -987,6 +1032,16 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
       }
       const text = result.content.trim();
       if (text) push({ role: 'assistant', content: text });
+      if (confirmDrafts) {
+        if (result.toolCalls.length || text !== PAPER_DRAFT_CONFIRMATION) {
+          runError = '模型未明确确认模拟草稿，草稿未提交';
+          finishStep(step, 'error', runError);
+          return text === PAPER_DRAFT_CONFIRMATION ? '' : text;
+        }
+        converged = true;
+        finishStep(step, 'done', `模型确认 ${orders.length} 条草稿，等待账本校验。`);
+        return orders.map(order => `- ${order.market} ${order.code} ${order.action === 'buy' ? '买入' : '卖出'} ${order.shares} 股，限价 ${order.limit}：${order.reason}`).join('\n');
+      }
       finishStep(
         step,
         text ? 'done' : 'error',
@@ -1040,7 +1095,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
     runError = '工具连续两轮没有新结果，已提前停止；请检查工具报错与数据源。';
   }
   if (context.paper && !runError) {
-    const orders = context.paper.orders.slice(initialOrders);
+    const orders = draftOrders();
     if (request.kind === 'advice' && !orders.length && !successfulWrites.has('create_advice') && !/NO_ACTION|INSUFFICIENT_DATA/.test(finalText)) {
       finalText = `【未提交模拟单】以下仅为研究说明，不是已执行的操作。\n${finalText}`;
     }

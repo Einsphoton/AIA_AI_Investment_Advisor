@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { AGENT_MAX_TURNS, CRISIS_THRESHOLDS, type AgentEvent } from '@aia/shared';
+import { AGENT_MAX_TURNS, CRISIS_THRESHOLDS, LLM_MAX_RETRIES, type AgentEvent } from '@aia/shared';
 
 import { createRepo } from '../src/db/repo.js';
 import { runAgent } from '../src/agent/loop.js';
@@ -31,6 +31,7 @@ import { clearHttpCache } from '../src/datasources/http.js';
 import { runFullPipeline } from '../src/services/advice.js';
 import { CRISIS_SNAPSHOT_KV_KEY } from '../src/services/crisis.js';
 import { refreshIpoOffers } from '../src/services/ipo.js';
+import { readBook } from '../src/services/paper.js';
 import type { AgentDeps, LoggerLike } from '../src/types/agent.js';
 import type { Repo } from '../src/types/repo.js';
 
@@ -108,6 +109,13 @@ function writeTextTurn(res: http.ServerResponse, text: string): void {
   );
   res.write('data: [DONE]\n\n');
   res.end();
+}
+
+function writeCalls(res: http.ServerResponse, turn: number, calls: [string, object][]): void {
+  const tool_calls = calls.map(([name, args], i) => ({ id: `call-${turn}-${i}`, type: 'function',
+    function: { name, arguments: JSON.stringify(args) } }));
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ choices: [{ message: { tool_calls }, finish_reason: 'tool_calls' }] }));
 }
 
 async function startFakeLlm(handle: (request: FakeRequest, res: http.ServerResponse) => void): Promise<FakeLlm> {
@@ -381,6 +389,98 @@ test('请求退避期间超时应为 LLM 超时而非用户取消，不重新打
     const run = await runAgent(deps, { kind: 'custom', title: '超时', goal: 'test' });
     assert.match(run.error ?? '', /超时/); assert.equal(fake.requests(), 1);
   } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+test('模拟决策超时后又遇到 429，冷却后继续同一轮，不重跑已完成的工具', async () => {
+  const payloads: Record<string, unknown>[] = [];
+  const fake = await startFakeLlm(({ requestNo, body }, res) => {
+    payloads.push(body);
+    if (requestNo === 1) return writeCalls(res, requestNo, [['list_assets', {}]]);
+    if (requestNo === 2) return sseHeaders(res);
+    if (requestNo <= 3 + LLM_MAX_RETRIES) {
+      res.writeHead(429, { 'Retry-After': '0.01' });
+      return res.end(JSON.stringify({ error: { message: 'The inference service is overloaded. Please try again later.' } }));
+    }
+    writeTextTurn(res, 'NO_ACTION 暂无满足条件的模拟单。');
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    repo.saveSettings({ llm: { timeoutMs: 350 } });
+    const run = await runAgent(deps, { kind: 'advice', title: '模拟决策', goal: '测试' });
+    assert.equal(run.status, 'done', String(run.error));
+    assert.equal(run.turns, 3);
+    assert.equal(fake.requests(), 4 + LLM_MAX_RETRIES);
+    assert.equal(run.steps.filter(step => step.toolName === 'list_assets').length, 1);
+    assert.equal(run.steps.filter(step => step.label === '等待模型服务恢复' && step.status === 'done').length, 1);
+    assert.match(run.steps.find(step => step.status === 'error')!.detail, /超时/);
+    assert.deepEqual(payloads.at(-1), payloads[2], '续用包含超时恢复指令和已有工具回执的请求');
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+test('等待上游恢复时可取消，不再发出恢复请求', async () => {
+  const fake = await startFakeLlm(({ requestNo }, res) => {
+    res.writeHead(429, requestNo <= LLM_MAX_RETRIES ? { 'Retry-After': '0' } : {});
+    res.end('busy');
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  const controller = new AbortController();
+  try {
+    const run = await runAgent(deps, { kind: 'advice', title: '模拟决策', goal: '测试', signal: controller.signal,
+      sink: (e) => {
+        if (e.type === 'step' && e.step.label === '等待模型服务恢复' && e.step.status === 'running') controller.abort();
+      },
+    });
+    assert.equal(run.error, '已取消');
+    assert.equal(fake.requests(), 1 + LLM_MAX_RETRIES);
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+test('最后一轮修正风控退单后，只有明确确认完整草稿才提交模拟账户', async (t) => {
+  for (const confirmed of [true, false]) await t.test(confirmed ? '明确确认' : '普通结论不能代替确认', async () => {
+    const quote = { code: '600001', market: 'CN', type: 'stock' };
+    const order = { ...quote, action: 'buy', targetPrice: 30, reason: '核实报价 29 元',
+      counterEvidence: '需求可能回落', invalidation: '收入下降时复核' };
+    const prompts: Record<string, unknown>[] = [];
+    const fake = await startFakeLlm(({ requestNo, body }, res) => {
+      prompts.push(body);
+      if (requestNo === 1) return writeCalls(res, requestNo, [['get_quote', quote]]);
+      if (requestNo === 2) return writeCalls(res, requestNo, [['list_watchlist', {}]]);
+      if (requestNo === 3) return writeCalls(res, requestNo, [['create_advice', { ...order, targetShares: 200 }], ['list_watchlist', {}]]);
+      if (requestNo === 4) return writeCalls(res, requestNo, [['create_advice', { ...order, targetShares: 100 }]]);
+      writeTextTurn(res, confirmed ? 'CONFIRM_DRAFTS' : '研究结束，请等待下一次复核。');
+    });
+    const { repo, dir, deps } = tempRepo(fake.baseUrl);
+    const fetch = globalThis.fetch;
+    try {
+      repo.saveSettings({ persona: 'balanced', budget: { ...repo.getSettings().budget, CN: 20_000 } });
+      clearHttpCache();
+      globalThis.fetch = (input, init) => String(input).startsWith(fake.baseUrl)
+        ? fetch(input, init) : Promise.resolve(Response.json({ data: { f43: 2900, f57: quote.code, f58: '报价样本', f59: 2 } }));
+      const run = await runAgent(deps, { kind: 'advice', title: '模拟决策', goal: '测试', maxTurns: 4 });
+      assert.equal(run.turns, 4);
+      assert.equal(fake.requests(), 5);
+      assert.deepEqual((prompts[2].tools as LlmToolSchema[]).map(tool => tool.function.name).sort(), ['create_advice', 'get_quote']);
+      assert.equal(run.steps.filter(step => step.toolName === 'list_watchlist').length, 1, '收尾阶段拒绝未开放的工具');
+      assert.match(run.steps.find(step => step.toolName === 'create_advice' && step.status === 'error')!.detail, /单标的上限/);
+      assert.equal(prompts[4].tools, undefined);
+      assert.match((prompts[4].messages as LlmMessage[]).at(-1)!.content!, /"shares":100/);
+      const orders = readBook(repo, 'balanced').orders;
+      if (confirmed) {
+        assert.equal(run.status, 'done', String(run.error));
+        assert.deepEqual(orders.map(o => [o.code, o.shares, o.status]), [['600001', 100, 'pending']]);
+        assert.match(run.summary, /已接收 1 条限价单/);
+      } else {
+        assert.match(run.error!, /未明确确认模拟草稿/);
+        assert.equal(orders.length, 0);
+      }
+      assert.equal(repo.listAdvice().length + repo.listTransactions().length, 0);
+    } finally {
+      globalThis.fetch = fetch;
+      clearHttpCache();
+      await fake.stop();
+      closeAndRemove(repo, dir);
+    }
+  });
 });
 
 test('空持仓、空期权研究与空打新范围保留运行记录，不请求模型', async () => {

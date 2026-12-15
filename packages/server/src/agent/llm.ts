@@ -101,7 +101,8 @@ export class LlmError extends Error {
   readonly code: string;
   readonly status: number | null;
 
-  constructor(message: string, code = 'LLM_ERROR', status: number | null = null) {
+  constructor(message: string, code = 'LLM_ERROR', status: number | null = null,
+    readonly retryAfterMs: number | null = null) {
     super(message);
     this.name = 'LlmError';
     this.code = code;
@@ -230,7 +231,7 @@ function digMessage(payload: unknown, depth = 0): string {
  * when a Go limit is reached without Extra usage / an invoice is overdue. That is
  * a billing state, not a bad key, so the message must say so.
  */
-export function readableHttpError(status: number, body: string): LlmError {
+export function readableHttpError(status: number, body: string, retryAfter: number | null = null): LlmError {
   const detail = providerMessage(body);
   const snippet = detail === '' ? '' : ` 厂商返回：${detail}`;
   if (status === 401 || status === 403) {
@@ -247,10 +248,10 @@ export function readableHttpError(status: number, body: string): LlmError {
     return new LlmError(`LLM 接口不存在（HTTP 404）：请检查 baseUrl 与模型名。${snippet}`, 'LLM_NOT_FOUND', status);
   }
   if (status === 429) {
-    return new LlmError(`LLM 触发限流（HTTP 429）：请稍后重试或更换模型。${snippet}`, 'LLM_RATE_LIMIT', status);
+    return new LlmError(`LLM 触发限流（HTTP 429）：请稍后重试或更换模型。${snippet}`, 'LLM_RATE_LIMIT', status, retryAfter);
   }
   if (status >= 500) {
-    return new LlmError(`LLM 上游错误（HTTP ${status}）：${snippet}`, 'LLM_UPSTREAM', status);
+    return new LlmError(`LLM 上游错误（HTTP ${status}）：${snippet}`, 'LLM_UPSTREAM', status, retryAfter);
   }
   return new LlmError(`LLM 请求失败（HTTP ${status}）：${snippet}`, 'LLM_HTTP', status);
 }
@@ -456,10 +457,11 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
         });
         if (!response.ok) {
           const body = await response.text().catch(() => '');
-          const httpError = readableHttpError(response.status, body);
+          const retryAfter = retryAfterMs(response);
+          const httpError = readableHttpError(response.status, body, retryAfter);
           // 429 / 5xx are transient: retry with backoff (honouring Retry-After).
           if (RETRYABLE_STATUSES.has(response.status) && attempt < LLM_MAX_RETRIES) {
-            const wait = retryAfterMs(response) ?? Math.round(LLM_RETRY_BASE_MS * 2 ** attempt * (1 + Math.random() * 0.3));
+            const wait = retryAfter ?? Math.round(LLM_RETRY_BASE_MS * 2 ** attempt * (1 + Math.random() * 0.3));
             logger?.warn?.(
               `LLM ${response.status}（第 ${attempt + 1}/${LLM_MAX_RETRIES} 次重试），${wait}ms 后重试：${httpError.message.slice(0, 120)}`,
             );

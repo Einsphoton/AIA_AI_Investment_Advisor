@@ -135,6 +135,7 @@ const KIND_INSTRUCTIONS: Record<AgentRunKind, string> = {
   advice: [
     '【任务】按当前投资性格管理模拟组合，已有研究不能替代最新报价核验。',
     '使用已提供的模拟持仓和资金，不必重复抓取。仅对入围股票补齐缺失财务数据。结合投资性格决定模拟交易或等待。',
+    '先用已有研究筛出最需要操作的少数标的，优先核实并处理其中证据最充分的。不要逐一重新研究全组合或反复拉取自选列表。后段推理留给报价、下单和修正风控拒绝。',
     '模拟资金独立，不将真实账户现金或持仓当作模拟资金。',
     '每条建议都必须调用 create_advice 写入，包含 code / market / type / action / targetShares / targetPrice / reason（引用工具数据）/ counterEvidence（最强反证）/ invalidation（失效条件和复查动作）/ confidence（0-1）。',
     'reason 用 Markdown：第一句给结论，随后 2-3 条依据，关键数字加粗，总长控制在 120 字以内（列表页只显示两行摘要，全文在悬浮浮窗中查看）。',
