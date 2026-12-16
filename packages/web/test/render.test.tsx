@@ -442,6 +442,14 @@ test('推理指标聚合：无数据与越界值都退化为「—」而不是�
     },
   ]);
   assert.equal(noCache.cacheHitRate, null, '没有输入 tokens 时不得报命中率');
+  const request = { phase: 'done' as const, turn: 1, model: 'm', ttftMs: null, latencyMs: 900,
+    promptTokens: 100, completionTokens: 10, cachedTokens: 0, tokensPerSecond: null };
+  const unreported = { ...request, cacheReported: false };
+  assert.equal(summarizeMetrics([unreported]).cacheHitRate, null);
+  const mixed = summarizeMetrics([unreported, { ...request, turn: 2, cacheReported: true }]);
+  assert.equal(mixed.promptTokens, 200);
+  assert.equal(mixed.measuredCacheInputTokens, 100);
+  assert.equal(mixed.cacheHitRate, 0);
   assert.equal(fmtCacheHitRate(noCache.cacheHitRate), '—');
   assert.equal(fmtCacheHitRate(2), '100.0%', '命中率上限 100%');
   assert.equal(fmtMilliseconds(null), '—');

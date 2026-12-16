@@ -156,7 +156,9 @@ export function AgentActivityDock() {
           <div className="agent-metric-label">KV Cache 命中率</div>
           <div className="agent-metric-value mono">{fmtCacheHitRate(totals.cacheHitRate)}</div>
           <div className="agent-metric-sub">
-            {totals.promptTokens > 0 ? `命中 ${fmtTokens(totals.cachedTokens)} / ${fmtTokens(totals.promptTokens)}` : '暂无缓存数据'}
+            {totals.measuredCacheInputTokens > 0
+              ? `命中 ${fmtTokens(totals.cachedTokens)} / ${fmtTokens(totals.measuredCacheInputTokens)}`
+              : '暂无缓存数据'}
           </div>
         </div>
       </div>

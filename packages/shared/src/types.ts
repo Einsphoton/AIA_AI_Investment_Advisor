@@ -2035,8 +2035,7 @@ export interface ChatMessage {
 /**
  * Inference metrics of one LLM request inside an agent run (`metrics` event).
  *
- * Every agent turn issues exactly one `/chat/completions` request, and the
- * server reports it in two phases:
+ * The server reports a completed logical model request in two phases:
  *   · `first-token` — the stream just produced its first delta; only `ttftMs` is
  *     known yet, usage counters are still 0 (the panel can show 首字延迟 live);
  *   · `done`        — the request finished; usage, cache hits and speed are final.
@@ -2058,6 +2057,8 @@ export interface InferenceMetrics {
   completionTokens: number;
   /** Prompt tokens served from the provider's prompt/KV cache. */
   cachedTokens: number;
+  /** False when the provider omitted cache usage. Older events omit this field. */
+  cacheReported?: boolean;
   /** completionTokens / generation seconds; null until the request ends. */
   tokensPerSecond: number | null;
 }

@@ -166,7 +166,6 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
     /* 没有评估 / 读库失败 = 按未评估处理。 */
   }
   const watchlist = repo.listWatchlist().map((item) => ({
-    id: item.id,
     name: item.name,
     code: item.code,
     market: item.market,
@@ -177,13 +176,9 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
     targetPrice: item.targetPrice,
     expectedReturn: item.expectedReturn,
     expectedReturnHorizon: item.expectedReturnHorizon,
-    thesis: trimForPrompt(item.thesis, 160),
+    thesis: trimForPrompt(item.thesis || item.aiSummary, 120),
     priceAt: item.priceAt,
-    // The full previous conclusion is re-sent on every turn; only its leading
-    // judgement matters for advice generation, and 200+ characters of prose per
-    // item dominated this goal (see `trimForPrompt` in ./analytics.js).
     aiSummaryAt: item.aiSummaryAt,
-    aiSummary: trimForPrompt(item.aiSummary, 240),
   }));
 
 
@@ -219,7 +214,6 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
     `已预占模拟单：${JSON.stringify(paper.orders.filter(o => o.status === 'pending').map(o => [o.market,o.code,o.action,o.shares,o.limit]))}。${paper.warnings.join('；')}`,
     '模拟成本单边 0.1%，以提交日之后首个完整交易日收盘价判断限价是否满足，未满足过期。提交前必须调用 get_quote 核实相同品种、市场、代码的报价与时点，缺失或陈旧则等待。',
     '逐单填写 counterEvidence（最强反方证据）、invalidation（可观察的失效条件及复核动作），缺少任一项只能模拟，不能复核；不得把危机映射概率、打新胜率、主观置信度视为已校准概率。',
-    `投资性格：${persona.label} — ${persona.guidance}`,
     `本月预算：${budget.markets.map((market) => budgetLine(market)).join('；')}`,
     `危机风险（最近一次危机评估）：${crisisLine}${
       crisisMeasures.length > 0 ? `；已触发的优先措施：${crisisMeasures.join('；')}` : ''
@@ -228,6 +222,7 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
     '1) 每条建议必须调用 create_advice 写入（code / market / type / action / targetShares / targetPrice / reason / counterEvidence / invalidation / confidence）。',
     '2) reason 必须引用具体数据（现价、估值、K 线位置、预算剩余、成本与盈亏）。',
     '3) 允许零交易；无机会写 NO_ACTION，证据不足写 INSUFFICIENT_DATA，不调用写工具。优先处理：风险敞口过大、估值偏高/偏低、预算内的高质量机会。',
+    '先用随附的组合、挂单、风险和候选数据筛选。仅为拟交易或证据有冲突的标的深查；同一阶段独立取数一次并发发出。候选旧报告可用 list_watchlist 按 code、market、type 补查。拟交易标的仍须用 get_quote 核价。',
     '4) 数据缺失要说明；不要给出没有数据支撑的目标价。',
     '4.1) 交易单位与额度（系统会机械校验，报错请按提示改正）：A 股/场内基金买入必须是 100 股（份）的整数倍，科创板最小 200 股；卖出可清掉零股；美股 1 股起。',
     '     按模拟可用现金扣除成本与同轮预占后确定数量。买入数量还须满足单标的仓位上限（含已持仓），按更严格的上限向下取合法交易单位；不足一手就等待。',
@@ -242,11 +237,11 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
   const room = goalBudget(repo, 'advice', ['advice']) - estimateTokens(instructions) - 100;
   const holdingRoom = Math.max(room / 2, room - estimateTokens(JSON.stringify(watchlist)));
   const portfolio = fitIndex(holdings, holdingRoom,
-    h => [h.market, h.type, h.code, h.shares, h.avgCost, h.price, h.unrealizedPnlPct],
-    'get_asset（字段：市场、品种、代码、份额、成本价、现价、浮盈亏%）');
+    h => [h.market, h.type, h.code, h.shares, h.avgCost, h.price, h.unrealizedPnlPct, h.marketValue, h.currency, h.priceAt],
+    'get_asset（字段：市场、品种、代码、份额、成本价、现价、浮盈亏%、市值、币种、报价时间）', 1200);
   const candidates = fitIndex(watchlist, room - estimateTokens(portfolio),
     w => [w.market, w.type, w.code, w.price, w.qualityScore, w.priceAt],
-    'list_watchlist（字段：市场、品种、代码、价格、质量分、报价时间）');
+    'list_watchlist（字段：市场、品种、代码、价格、质量分、报价时间）', 1200);
   const goal = `${instructions}\n持仓（含成本与盈亏）：${portfolio}\n自选标的：${candidates}`;
 
   const run = await agent.run({

@@ -708,6 +708,8 @@ const listWatchlist: RegisteredTool = {
       properties: {
         ...pageFields,
         code: { type: 'string', description: '按代码查单个标的，避免拉取整池' },
+        market: { type: 'string', enum: ['CN', 'HK', 'US'] },
+        type: { type: 'string', enum: ['stock', 'etf', 'fund'] },
         status: {
           type: 'string',
           enum: ['active', 'retired', 'all'],
@@ -721,7 +723,13 @@ const listWatchlist: RegisteredTool = {
     const raw = str(args, 'status').toLowerCase();
     const status = raw === 'active' || raw === 'retired' ? raw : 'all';
     const code = str(args, 'code').toUpperCase();
-    const items = ctx.repo.listWatchlist(status).filter(row => !code || row.code.toUpperCase() === code).map((row) => ({
+    const market = str(args, 'market').toUpperCase();
+    const type = str(args, 'type').toLowerCase();
+    const items = ctx.repo.listWatchlist(status).filter(row =>
+      (!market || row.market === market) &&
+      (!type || row.type === type) &&
+      (!code || ds.normalizeCode(row.market, row.code) === ds.normalizeCode(row.market, code)),
+    ).map((row) => ({
       id: row.id,
       name: row.name,
       code: row.code,
@@ -738,8 +746,10 @@ const listWatchlist: RegisteredTool = {
       qualityScore: row.qualityScore,
       targetPrice: row.targetPrice,
       expectedReturn: row.expectedReturn,
+      expectedReturnHorizon: row.expectedReturnHorizon,
       thesis: row.thesis,
       aiSummary: row.aiSummary,
+      aiSummaryAt: row.aiSummaryAt,
       note: row.note,
       // P3：退役状态与次数必须回传，模型才能决定「再次确认退役」还是「复活」。
       status: row.status,

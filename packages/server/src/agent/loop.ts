@@ -48,7 +48,7 @@ import {
   type ChatMessage,
 } from '@aia/shared';
 import type { AgentDeps, AgentRunRequest, EventSink } from '../types/agent.js';
-import type { RunMessageRow, RunRow } from '../types/models.js';
+import type { InferenceRequestRow, RunMessageRow, RunRow } from '../types/models.js';
 import { createLlmClient, isIncompleteFinish, LlmError, NOT_CONFIGURED_MESSAGE, type ChatRequest, type LlmClient, type LlmMessage } from './llm.js';
 import { commitOrders, readBook } from '../services/paper.js';
 import { compactContext } from './context.js';
@@ -204,7 +204,6 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
   const runId = randomUUID();
   const startedAt = new Date().toISOString();
   const llmConfig = resolveLlmConfig(deps);
-  const client = createLlmClient(llmConfig, deps.logger);
   // 机械接地校验的证据累积器：每个 run 一份，开始时清空（runId 唯一，防御性重置）。
   clearToolEvidence(runId);
   const allowWrites = new Set<AllowWrite>(request.allowWrites ?? DEFAULT_WRITES[request.kind] ?? []);
@@ -215,6 +214,12 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
   /** P1-3: set when this run continues an earlier trajectory. */
   const resumeRunId =
     typeof request.resumeRunId === 'string' && request.resumeRunId.trim() ? request.resumeRunId.trim() : null;
+  const chatSessionId = request.kind === 'chat'
+    ? request.sessionId || (request.target?.startsWith('chat:') ? request.target.slice(5) : undefined)
+    : undefined;
+  const resumedSessionId = resumeRunId && (repo.getRunCacheSessionId(resumeRunId) || resumeRunId);
+  const cacheSessionId = chatSessionId || resumedSessionId || runId;
+  const client = createLlmClient(llmConfig, deps.logger, cacheSessionId);
 
   let run: RunRow;
   try {
@@ -225,7 +230,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
       target: request.target ?? null,
       title: resumeRunId ? `${request.title}（续跑 ${resumeRunId.slice(0, 8)}）` : request.title,
       startedAt,
-    });
+    }, cacheSessionId);
   } catch (error) {
     deps.logger.error('failed to create agent run', error);
     throw error;
@@ -373,8 +378,8 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
    * Appends a message to the live context **and** to the trajectory.
    *
    * Compaction below rewrites `messages` in place without going through `push`,
-   * so the stored transcript always keeps the full, uncompacted trajectory and a
-   * resumed run re-derives the exact same compacted view (deterministic).
+   * so the stored transcript keeps the uncompacted trajectory and a resumed
+   * run can compact it for the new request budget.
    */
   const push = (message: LlmMessage): void => {
     messages.push(message);
@@ -529,9 +534,19 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
   let overloadRetried = false;
   // The HTTP client has already tried short retries. Give a busy provider one
   // longer cooldown without consuming a model turn or replaying any tool calls.
-  const chatWithCooldown = async (chat: ChatRequest) => {
+  const chatWithCooldown = async (
+    chat: ChatRequest,
+    turn: number,
+    purpose: InferenceRequestRow['purpose'],
+    estimatedPromptTokens: number,
+  ) => {
+    const observed: ChatRequest = {
+      ...chat,
+      onMetrics: (metrics) => safeEmit(request.sink, { type: 'metrics', runId, metrics: { ...metrics, turn } }),
+      onRequestComplete: (metrics) => repo.addInferenceRequest({ ...metrics, runId, turn, purpose, estimatedPromptTokens }),
+    };
     try {
-      return await client.chat(chat);
+      return await client.chat(observed);
     } catch (error) {
       if (!research || overloadRetried || isAborted() || !(error instanceof LlmError) ||
           (error.status !== 429 && error.status !== 503)) throw error;
@@ -546,7 +561,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
         throw abort;
       }
       finishStep(step, 'done', '等待结束，恢复当前推理请求。');
-      return client.chat(chat);
+      return client.chat(observed);
     }
   };
   const recoveryReasons = new Set<string>();
@@ -673,12 +688,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
             streamedText += delta;
             safeEmit(request.sink, { type: 'text', runId, delta });
           },
-          // P3: inference telemetry (TTFT / tokens / KV-cache hits) of this turn.
-          onMetrics: (metrics) => {
-            if (!request.sink) return;
-            safeEmit(request.sink, { type: 'metrics', runId, metrics: { ...metrics, turn: turns } });
-          },
-        });
+        }, turns, 'inference', compacted.afterTokens);
       } catch (error) {
         const message = error instanceof LlmError ? error.message : error instanceof Error ? error.message : String(error);
         if (isAborted()) {
@@ -1024,7 +1034,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
           streamedText += delta;
           safeEmit(request.sink, { type: 'text', runId, delta });
         },
-      });
+      }, turns + 1, confirmDrafts ? 'confirm' : 'wrap-up', compacted.afterTokens);
       promptTokens += result.promptTokens;
       completionTokens += result.completionTokens;
       if (isIncompleteFinish(result.finishReason)) {

@@ -260,6 +260,13 @@ export interface RunRow {
   finishedAt: string | null;
 }
 
+export type InferenceRequestRow = import('../agent/llm.js').LlmRequestObservation & {
+  runId: string;
+  turn: number;
+  purpose: 'inference' | 'wrap-up' | 'confirm';
+  estimatedPromptTokens: number;
+};
+
 export interface StepRow {
   id: string;
   runId: string;

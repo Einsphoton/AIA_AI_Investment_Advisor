@@ -89,6 +89,7 @@ import type {
   OptionSettlementPatch,
   OptionSettlementRow,
   PendingWriteRow,
+  InferenceRequestRow,
   RunMessageRow,
   RunRow,
   StepRow,
@@ -2015,13 +2016,14 @@ class SqliteRepo implements Repo {
   createRun(
     input: Omit<RunRow, 'finishedAt' | 'summary' | 'error' | 'turns' | 'promptTokens' | 'completionTokens'> &
       Partial<RunRow>,
+    cacheSessionId?: string,
   ): RunRow {
     const startedAt = input.startedAt ?? nowIso();
     this.run(
       `INSERT INTO agent_runs (
          id, kind, status, target, title, summary, error, turns, prompt_tokens, completion_tokens,
-         started_at, finished_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         started_at, finished_at, cache_session_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       input.id,
       input.kind,
       input.status,
@@ -2034,6 +2036,7 @@ class SqliteRepo implements Repo {
       input.completionTokens ?? 0,
       startedAt,
       input.finishedAt ?? null,
+      cacheSessionId ?? null,
     );
     const created = this.getRun(input.id);
     if (!created) throw new Error(`createRun: row ${input.id} disappeared after insert`);
@@ -2071,6 +2074,22 @@ class SqliteRepo implements Repo {
   getRun(id: string): RunRow | undefined {
     const row = this.get('SELECT * FROM agent_runs WHERE id = ?', id);
     return row ? rowToRun(row) : undefined;
+  }
+
+  getRunCacheSessionId(id: string): string | null {
+    return nullableStr(this.get('SELECT cache_session_id FROM agent_runs WHERE id = ?', id)?.cache_session_id);
+  }
+
+  addInferenceRequest(input: InferenceRequestRow): void {
+    this.run(
+      `INSERT INTO agent_inference_requests (
+         run_id, turn, purpose, model, estimated_prompt_tokens, prompt_tokens, completion_tokens, cached_tokens,
+         reasoning_tokens, ttft_ms, first_text_ms, latency_ms, http_attempts, finish_reason, error_code
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      input.runId, input.turn, input.purpose, input.model, input.estimatedPromptTokens, input.promptTokens,
+      input.completionTokens, input.cachedTokens, input.reasoningTokens, input.ttftMs, input.firstTextMs,
+      input.latencyMs, input.httpAttempts, input.finishReason, input.errorCode,
+    );
   }
 
   listRuns(filter: { limit?: number; kind?: RunRow['kind']; status?: RunRow['status'] } = {}): RunRow[] {

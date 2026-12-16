@@ -51,6 +51,7 @@ import type {
   OptionSettlementPatch,
   OptionSettlementRow,
   PendingWriteRow,
+  InferenceRequestRow,
   RunMessageRow,
   RunRow,
   StepRow,
@@ -221,10 +222,13 @@ export interface Repo {
   deleteCrisisAssessment(id: string): boolean;
 
   /* ── agent runs ────────────────────────────────────────────────────────── */
-  createRun(input: Omit<RunRow, 'finishedAt' | 'summary' | 'error' | 'turns' | 'promptTokens' | 'completionTokens'> & Partial<RunRow>): RunRow;
+  createRun(input: Omit<RunRow, 'finishedAt' | 'summary' | 'error' | 'turns' | 'promptTokens' | 'completionTokens'> & Partial<RunRow>,
+    cacheSessionId?: string): RunRow;
   updateRun(id: string, patch: Partial<Omit<RunRow, 'id'>>): RunRow | undefined;
   getRun(id: string): RunRow | undefined;
+  getRunCacheSessionId(id: string): string | null;
   listRuns(filter?: { limit?: number; kind?: AgentRunKind; status?: AgentRunStatus }): RunRow[];
+  addInferenceRequest(input: InferenceRequestRow): void;
   /**
    * Boot-time reconciliation: marks every run still `running` as `error`.
    *

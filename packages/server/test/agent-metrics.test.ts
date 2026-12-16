@@ -16,6 +16,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import type { AgentEvent, InferenceMetrics } from '@aia/shared';
 
@@ -251,6 +252,62 @@ test('P3: cache 命中数不会超过 prompt tokens（防止命中率 > 100%）'
     assert.equal(done!.metrics.promptTokens, 10);
     assert.equal(done!.metrics.cachedTokens, 10, '命中数必须被钳制到 prompt tokens 以内');
   } finally {
+    await fake.stop();
+    closeAndRemove(repo, dir);
+  }
+});
+
+test('后台请求保存未知缓存、零命中、失败与续跑会话', { timeout: 20_000 }, async () => {
+  const fake = await startFakeLlm((number, res) => {
+    if (number === 1) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'invalid credentials' } }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      choices: [{ message: { content: '结论' }, finish_reason: 'stop' }],
+      usage: {
+        prompt_tokens: 120,
+        completion_tokens: 10,
+        completion_tokens_details: { reasoning_tokens: 6 },
+        ...(number === 3 ? { prompt_cache_hit_tokens: 0 } : {}),
+      },
+    }));
+  });
+  const { deps, repo, dir } = tempRepo(fake.baseUrl);
+  const db = new DatabaseSync(path.join(dir, 'advisor.db'), { readOnly: true });
+  try {
+    const request = { kind: 'custom' as const, title: '后台测试', goal: '请分析' };
+    const failed = await runAgent(deps, request);
+    const recovered = await runAgent(deps, { ...request, resumeRunId: failed.id });
+    const resumed = await runAgent(deps, { ...request, resumeRunId: recovered.id });
+    assert.equal(failed.status, 'error');
+    assert.equal(recovered.status, 'done');
+    assert.equal(resumed.status, 'done');
+    assert.equal(repo.getRunCacheSessionId(failed.id), failed.id);
+    assert.equal(repo.getRunCacheSessionId(recovered.id), failed.id);
+    assert.equal(repo.getRunCacheSessionId(resumed.id), failed.id);
+    assert.equal('cacheSessionId' in resumed, false);
+    const records = db.prepare(`SELECT prompt_tokens, cached_tokens, reasoning_tokens, first_text_ms, http_attempts,
+      error_code FROM agent_inference_requests ORDER BY id`).all().map(row => ({ ...row }));
+    assert.equal(records.length, 3);
+    assert.ok(records[0].error_code);
+    assert.equal(records[0].prompt_tokens, null);
+    assert.equal(records[0].first_text_ms, null);
+    assert.deepEqual(records.map(row => row.cached_tokens), [null, null, 0]);
+    assert.deepEqual(records.map(row => row.http_attempts), [1, 1, 1]);
+    assert.deepEqual(records.slice(1).map(row => row.reasoning_tokens), [6, 6]);
+    assert.equal(typeof records[1].first_text_ms, 'number');
+    const chat = { kind: 'chat' as const, title: '连续对话', goal: '继续', target: 'chat:session-1', allowWrites: [] };
+    const first = await runAgent(deps, { ...chat, sessionId: 'session-1' });
+    const second = await runAgent(deps, chat);
+    assert.equal(repo.getRunCacheSessionId(first.id), 'session-1');
+    assert.equal(repo.getRunCacheSessionId(second.id), 'session-1');
+    repo.clearAllData();
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM agent_inference_requests').get()?.n, 0);
+  } finally {
+    db.close();
     await fake.stop();
     closeAndRemove(repo, dir);
   }

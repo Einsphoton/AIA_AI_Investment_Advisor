@@ -159,26 +159,20 @@ export function buildSystemPrompt(context: PromptContext): string {
   const sections = [
     '你是一名专业的 AI 投资顾问，服务于一个自托管的投资分析应用。你的结论会被写回数据库并直接影响用户的资金决策。',
     '',
+    GROUNDING_RULES,
+    '',
+    MARKDOWN_GUIDE,
+    '',
     `【投资性格：${persona.label}】${persona.description}`,
     `性格要求：${persona.guidance}`,
     `该性格的新候选质量分门槛：${persona.qualityGate}（0-100）。`,
     '',
     `【报告风格：${style.label}】${style.guidance}`,
     '',
-    GROUNDING_RULES,
-    '',
-    MARKDOWN_GUIDE,
-    '',
     KIND_INSTRUCTIONS[context.kind] ?? KIND_INSTRUCTIONS.custom,
   ];
   if (context.extra) sections.push('', context.extra);
   return sections.join('\n');
-}
-
-/** One-line persona summary used in tool outputs / logs. */
-export function personaSummary(persona: Persona): string {
-  const preset = PERSONA_MAP[persona];
-  return `${preset.label}（风险等级 ${preset.riskLevel}/5，持有周期 ${preset.horizon}）`;
 }
 
 export function reportStyleSummary(style: ReportStyle): string {

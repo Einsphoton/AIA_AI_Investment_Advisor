@@ -13,17 +13,15 @@
  *     Pipelines can opt into a final emergency pass over recent tool bodies. A "turn"
  *     is a user message in a chat and an assistant+tool group in a pipeline run
  *     (which has exactly one user message) — see {@link protectBoundary}.
- *  3. When compaction runs, every older `tool` result shrinks to at most
- *     `AGENT_OLD_TOOL_RESULT_CHARS` characters and is prefixed with `[已压缩]`,
- *     keeping the tool name and the ok/fail status so the model still knows the
- *     data once existed.
- *  4. Still over budget → drop the oldest whole assistant-tool_calls groups and
- *     insert/update exactly one `[历史压缩] …` notice.
+ *  3. Shrink only as many older tool results as needed, starting closest to
+ *     the protected window so the longest possible prefix remains reusable.
+ *  4. Still over budget → drop complete older assistant-tool_calls groups,
+ *     again working backwards, and place the notice at the first omission.
  *  5. The assistant↔tool pairing invariant is repaired **both ways**: orphan
  *     `tool` messages are dropped, and a `tool_calls` entry with no result gets
  *     a synthetic `[已取消]` result (a cancelled run can leave that gap).
  *  6. No LLM, no randomness, no clock: the same input always yields the same
- *     output, so a resumed run (P1-3) rebuilds exactly what the model saw.
+ *     output for the same transcript and budget.
  *
  * Budget: `budgetTokens - outputReserveTokens` (the reserve pays for the model's
  * own answer). Tool schemas count towards it, because they are part of the
@@ -59,6 +57,7 @@ const ASCII_TOKENS_PER_CHAR = 0.25;
 const MAX_TOOL_NAME_CHARS = 48;
 /** Matches the notice so a second pass updates it instead of adding another. */
 const DROPPED_COUNT_PATTERN = /已省略\s*(\d+)\s*轮/;
+const WEB_FENCE = ['<<UNTRUSTED_WEB_CONTENT>>', '<</UNTRUSTED_WEB_CONTENT>>'] as const;
 
 export interface CompactOptions {
   /** Total context window of the model (e.g. `llm.contextTokens`). */
@@ -171,9 +170,16 @@ function toolStatus(content: string): 'ok' | 'fail' {
 function shrinkToolResult(content: string, name: string | undefined): string {
   const tool = (name ?? 'unknown').slice(0, MAX_TOOL_NAME_CHARS);
   const prefix = `${COMPACTED_TOOL_MARKER} [tool=${tool} ${toolStatus(content)}] `;
-  const room = Math.max(0, AGENT_OLD_TOOL_RESULT_CHARS - prefix.length - 1);
-  if (room === 0) return prefix.slice(0, AGENT_OLD_TOOL_RESULT_CHARS);
-  return `${prefix}${content.slice(0, room)}…`;
+  return prefix + truncateExcerpt(content, AGENT_OLD_TOOL_RESULT_CHARS - prefix.length);
+}
+
+function truncateExcerpt(content: string, maxChars: number): string {
+  const [open, close] = WEB_FENCE;
+  const untrusted = content.includes(open);
+  const room = maxChars - 1 - (untrusted ? open.length + close.length : 0);
+  const text = untrusted ? content.replaceAll(open, '').replaceAll(close, '') : content;
+  const preview = text.slice(0, Math.max(0, room)).replace(/[\uD800-\uDBFF]$/, '');
+  return untrusted ? `${open}${preview}…${close}` : `${preview}…`;
 }
 
 /** Keep each tool reply paired with its exact call. Share the remaining budget across
@@ -191,12 +197,13 @@ function fitToolBodies(messages: LlmMessage[], excess: number): number {
   for (const [i, { message, tokens, content }] of bodies.entries()) {
     const cap = Math.max(96, Math.floor(room / (bodies.length - i)));
     if (tokens <= cap) { room -= tokens; continue; }
-    const untrusted = content.includes('<<UNTRUSTED_WEB_CONTENT>>');
-    const text = untrusted ? content.replaceAll(/<<\/?UNTRUSTED_WEB_CONTENT>>/g, '') : content;
+    const [open, close] = WEB_FENCE;
+    const untrusted = content.includes(open);
+    const text = untrusted ? content.replaceAll(open, '').replaceAll(close, '') : content;
     const excerpt = (n: number) => {
       const preview = text.slice(0, n).replace(/[\uD800-\uDBFF]$/, '');
       return JSON.stringify({ notice: `${COMPACTED_TOOL_MARKER} 仅摘录，缺失部分不可推断`, status: toolStatus(content),
-        preview: untrusted ? `<<UNTRUSTED_WEB_CONTENT>>${preview}<</UNTRUSTED_WEB_CONTENT>>` : preview });
+        preview: untrusted ? `${open}${preview}${close}` : preview });
     };
     let lo = 0, hi = Math.min(text.length, cap * 4);
     while (lo < hi) {
@@ -398,50 +405,45 @@ export function compactContext(messages: LlmMessage[], options: CompactOptions):
   let droppedTurns = 0;
 
   if (beforeTokens > budget) {
-    // Step 1 — shrink every historical tool result (never the recent turns).
-    for (let index = 0; index < protectFrom; index += 1) {
+    // Leave the unchanged prefix alone whenever a later reply frees enough space.
+    let tokens = beforeTokens;
+    for (let index = protectFrom - 1; index >= 0 && tokens > budget; index -= 1) {
       const message = work[index];
       if (message.role !== 'tool') continue;
       const content = typeof message.content === 'string' ? message.content : '';
       if (content.length <= AGENT_OLD_TOOL_RESULT_CHARS) continue;
-      message.content = shrinkToolResult(content, message.name);
+      const excerpt = shrinkToolResult(content, message.name);
+      const saved = estimateTokens(content) - estimateTokens(excerpt);
+      if (saved <= 0) continue;
+      message.content = excerpt;
+      tokens -= saved;
       shrunkenToolResults += 1;
     }
 
-    // Step 2 — still over budget: drop the oldest whole assistant+tool groups.
-    if (countMessagesTokens(work, tools) > budget) {
-      // Room is reserved for the notice that replaces the dropped history, so the
-      // final list (notice included) really stays inside the budget.
-      const noticeTokens = work.some(isHistoryNote)
-        ? 0
-        : messageTokens({
-            role: 'user',
-            content: `${DROPPED_HISTORY_MARKER} 已省略 00 轮更早的推理与工具结果，如需请重新调用工具获取。`,
-          });
+    if (tokens > budget) {
+      const oldNotice = work.findIndex(isHistoryNote);
+      const oldCount = oldNotice < 0 ? 0 : parseDroppedCount(String(work[oldNotice].content));
+      const notice: LlmMessage = { role: 'user', content: '' };
       const dropped = new Set<number>();
-      let remaining = work;
-      for (const group of collectToolGroups(work)) {
-        if (countMessagesTokens(remaining, tools) + noticeTokens <= budget) break;
+      let firstOmission = oldNotice < 0 ? work.length : oldNotice;
+      for (const group of collectToolGroups(work).reverse()) {
         const indexes = [group.assistant, ...group.tools];
         if (indexes.some((index) => index >= protectFrom)) continue; // recent turn
-        for (const index of indexes) dropped.add(index);
+        for (const index of indexes) {
+          dropped.add(index);
+          tokens -= messageTokens(work[index]);
+        }
+        firstOmission = Math.min(firstOmission, group.assistant);
         droppedTurns += 1;
-        remaining = work.filter((_, index) => !dropped.has(index));
+        notice.content = `${DROPPED_HISTORY_MARKER} 已省略 ${oldCount + droppedTurns} 轮更早的推理与工具结果，如需请重新调用工具获取。`;
+        const noticeCost = messageTokens(notice) - (oldNotice < 0 ? 0 : messageTokens(work[oldNotice]));
+        if (tokens + noticeCost <= budget) break;
       }
       if (droppedTurns > 0) {
-        work = remaining;
-        // Exactly one synthetic notice; a second compaction updates its count.
-        const existing = work.find(isHistoryNote);
-        const total = droppedTurns + (existing ? parseDroppedCount(String(existing.content)) : 0);
-        const notice: LlmMessage = {
-          role: 'user',
-          content: `${DROPPED_HISTORY_MARKER} 已省略 ${total} 轮更早的推理与工具结果，如需请重新调用工具获取。`,
-        };
-        if (existing) existing.content = notice.content;
-        else {
-          const lastSystem = work.reduce((found, message, index) => (message.role === 'system' ? index : found), -1);
-          work.splice(lastSystem + 1, 0, notice);
-        }
+        work = work.flatMap((message, index) => {
+          if (index === firstOmission) return [notice];
+          return index === oldNotice || dropped.has(index) ? [] : [message];
+        });
       }
     }
   }
@@ -470,12 +472,12 @@ export function compactContext(messages: LlmMessage[], options: CompactOptions):
           typeof message.content === 'string' &&
           message.content.length > HARD_TRIM_FLOOR_CHARS,
       )
-      .sort((a, b) => String(b.content).length - String(a.content).length);
+      .reverse();
     for (const message of trimmable) {
       if (countMessagesTokens(repaired.messages, tools) <= budget) break;
       const content = String(message.content);
       const keep = Math.max(HARD_TRIM_FLOOR_CHARS, Math.floor(content.length / 2));
-      message.content = `${content.slice(0, keep)}…${COMPACTED_TOOL_MARKER}（为满足上下文预算已强制裁剪，原始 ${content.length} 字符）`;
+      message.content = `${truncateExcerpt(content, keep)}${COMPACTED_TOOL_MARKER}（为满足上下文预算已强制裁剪，原始 ${content.length} 字符）`;
       hardTrimmedMessages += 1;
     }
     // Re-repair: the hard pass may have replaced a body but never a pairing.

@@ -59,6 +59,20 @@ export interface LlmToolSchema {
  */
 export type LlmRequestMetrics = Omit<InferenceMetrics, 'turn'>;
 
+export interface LlmRequestObservation {
+  model: string;
+  promptTokens: number | null;
+  completionTokens: number | null;
+  cachedTokens: number | null;
+  reasoningTokens: number | null;
+  ttftMs: number | null;
+  firstTextMs: number | null;
+  latencyMs: number;
+  httpAttempts: number;
+  finishReason: string | null;
+  errorCode: string | null;
+}
+
 export interface ChatRequest {
   messages: LlmMessage[];
   tools?: LlmToolSchema[];
@@ -72,9 +86,11 @@ export interface ChatRequest {
   /**
    * Called twice per request: once when the first streamed delta arrives
    * (`phase: 'first-token'`, TTFT known) and once when the request settles
-   * (`phase: 'done'`, usage + speed final). Never called on failure.
+   * (`phase: 'done'`, usage + speed final) on a completed response.
    */
   onMetrics?: (metrics: LlmRequestMetrics) => void;
+  /** One record per logical call, including calls that end in error. */
+  onRequestComplete?: (observation: LlmRequestObservation) => void;
   signal?: AbortSignal;
 }
 
@@ -260,6 +276,8 @@ export function readableHttpError(status: number, body: string, retryAfter: numb
 interface LlmUsage {
   prompt_tokens?: number;
   completion_tokens?: number;
+  completion_tokens_details?: { reasoning_tokens?: number } | null;
+  reasoning_tokens?: number;
   /** OpenAI / OpenCode: `prompt_tokens_details.cached_tokens`. */
   prompt_tokens_details?: { cached_tokens?: number } | null;
   /** DeepSeek: explicit hit/miss split of `prompt_tokens`. */
@@ -269,26 +287,18 @@ interface LlmUsage {
   cache_read_input_tokens?: number;
 }
 
-/**
- * Prompt tokens the provider served from its prompt/KV cache.
- *
- * Providers spell this differently and all three shapes appear in the wild
- * (OpenCode/OpenAI `prompt_tokens_details.cached_tokens`, DeepSeek
- * `prompt_cache_hit_tokens`, Anthropic proxies `cache_read_input_tokens`), so we
- * read whichever one is present. Missing / non-numeric values become 0, which
- * makes the UI show「—」instead of a made-up hit rate.
- */
+function reportedTokenCount(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
+}
+
+function reportedCachedTokens(usage: LlmUsage | null | undefined): number | null {
+  return reportedTokenCount(usage?.prompt_tokens_details?.cached_tokens) ??
+    reportedTokenCount(usage?.prompt_cache_hit_tokens) ??
+    reportedTokenCount(usage?.cache_read_input_tokens);
+}
+
 export function cachedTokensFromUsage(usage: LlmUsage | null | undefined): number {
-  if (!usage) return 0;
-  const candidates = [
-    usage.prompt_tokens_details?.cached_tokens,
-    usage.prompt_cache_hit_tokens,
-    usage.cache_read_input_tokens,
-  ];
-  for (const value of candidates) {
-    if (typeof value === 'number' && Number.isFinite(value) && value > 0) return Math.floor(value);
-  }
-  return 0;
+  return reportedCachedTokens(usage) ?? 0;
 }
 
 interface StreamChunk {
@@ -329,10 +339,12 @@ export function providerHeaders(baseUrl: string, apiKey: string, sessionId: stri
   return headers;
 }
 
-export function createLlmClient(configInput: Partial<LlmConfig> | undefined, logger?: LoggerLike): LlmClient {
+export function createLlmClient(
+  configInput: Partial<LlmConfig> | undefined,
+  logger?: LoggerLike,
+  sessionId: string = globalThis.crypto.randomUUID(),
+): LlmClient {
   const config = normalizeConfig(configInput);
-  /** Stable per client instance, i.e. per run/conversation for OpenCode routing. */
-  const sessionId = globalThis.crypto.randomUUID();
 
   /**
    * One abort scope per logical LLM request. It links the caller's `signal` (user
@@ -345,6 +357,7 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
    */
   interface HttpScope {
     readonly signal: AbortSignal;
+    httpAttempts: number;
     /** True when the *caller* aborted (as opposed to our own timeout). */
     externalAborted(): boolean;
     timeout(): 'request' | 'idle' | 'total' | null;
@@ -367,6 +380,7 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
     if (external?.aborted) controller.abort(external.reason);
     return {
       signal: controller.signal,
+      httpAttempts: 0,
       externalAborted: () => external?.aborted === true,
       timeout: () => timeout,
       progress: () => {
@@ -445,6 +459,7 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
     let lastError: unknown = null;
     for (let attempt = 0; attempt <= LLM_MAX_RETRIES; attempt += 1) {
       try {
+        scope.httpAttempts += 1;
         const response = await fetch(`${config.baseUrl}/chat/completions`, {
           method: 'POST',
           headers: {
@@ -503,8 +518,11 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
    */
   interface MetricsTracker {
     firstToken(model?: string): void;
-    done(usage: { model: string; promptTokens: number; completionTokens: number; cachedTokens: number }): LlmRequestMetrics;
-    readonly ttftMs: number | null;
+    firstText(): void;
+    resetUsage(): void;
+    recordUsage(usage: LlmUsage): void;
+    done(model: string): LlmRequestMetrics;
+    observation(result: ChatResult | undefined, errorCode: string | null, httpAttempts: number): LlmRequestObservation;
   }
 
   function createMetricsTracker(
@@ -513,6 +531,14 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
   ): MetricsTracker {
     const startedAt = Date.now();
     let ttftMs: number | null = null;
+    let firstTextMs: number | null = null;
+    let promptTokens: number | null = null;
+    let completionTokens: number | null = null;
+    let cachedTokens: number | null = null;
+    let reasoningTokens: number | null = null;
+    const cacheCount = () => cachedTokens === null || promptTokens === null
+      ? cachedTokens
+      : Math.min(cachedTokens, promptTokens);
     const emit = (metrics: LlmRequestMetrics): void => {
       try {
         onMetrics?.(metrics);
@@ -521,8 +547,23 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
       }
     };
     return {
-      get ttftMs() {
-        return ttftMs;
+      firstText() {
+        firstTextMs ??= Date.now() - startedAt;
+      },
+      resetUsage() {
+        promptTokens = completionTokens = cachedTokens = reasoningTokens = null;
+      },
+      recordUsage(usage) {
+        promptTokens = reportedTokenCount(usage.prompt_tokens) ?? promptTokens;
+        completionTokens = reportedTokenCount(usage.completion_tokens) ?? completionTokens;
+        cachedTokens = reportedCachedTokens(usage) ?? cachedTokens;
+        reasoningTokens = reportedTokenCount(usage.completion_tokens_details?.reasoning_tokens) ??
+          reportedTokenCount(usage.reasoning_tokens) ?? reasoningTokens;
+      },
+      observation(result, errorCode, httpAttempts) {
+        return { model: result?.model || fallbackModel, promptTokens, completionTokens, cachedTokens: cacheCount(),
+          reasoningTokens, ttftMs, firstTextMs, latencyMs: result?.latencyMs ?? Date.now() - startedAt,
+          httpAttempts, finishReason: result?.finishReason ?? null, errorCode };
       },
       firstToken(model?: string): void {
         if (ttftMs !== null) return;
@@ -538,21 +579,21 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
           tokensPerSecond: null,
         });
       },
-      done(usage): LlmRequestMetrics {
+      done(model): LlmRequestMetrics {
         const latencyMs = Date.now() - startedAt;
         // Speed is measured from the first token, i.e. pure generation time.
         const generationMs = ttftMs === null ? latencyMs : Math.max(1, latencyMs - ttftMs);
         const metrics: LlmRequestMetrics = {
           phase: 'done',
-          model: usage.model || fallbackModel,
+          model: model || fallbackModel,
           ttftMs,
           latencyMs,
-          promptTokens: usage.promptTokens,
-          completionTokens: usage.completionTokens,
-          // A provider must never report more cached tokens than prompt tokens.
-          cachedTokens: Math.max(0, Math.min(usage.cachedTokens, usage.promptTokens)),
+          promptTokens: promptTokens ?? 0,
+          completionTokens: completionTokens ?? 0,
+          cachedTokens: promptTokens === null ? 0 : (cacheCount() ?? 0),
+          cacheReported: cachedTokens !== null && promptTokens !== null,
           tokensPerSecond:
-            usage.completionTokens > 0 ? Math.round((usage.completionTokens / (generationMs / 1000)) * 10) / 10 : null,
+            completionTokens ? Math.round((completionTokens / (generationMs / 1000)) * 10) / 10 : null,
         };
         emit(metrics);
         return metrics;
@@ -580,6 +621,7 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
     const scope = createHttpScope(request.signal, request.allowActiveStream);
     const exchange = async (): Promise<ChatResult> => {
       const attempt = async (plain: boolean, messages: LlmMessage[]): Promise<ChatResult> => {
+        tracker.resetUsage();
         const payload: Record<string, unknown> = {
           model,
           messages: echoReasoning ? messages : stripReasoningContent(messages),
@@ -661,10 +703,21 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
         }
       }
     };
+    let result: ChatResult | undefined;
+    let errorCode: string | null = null;
     try {
-      return await exchange();
+      result = await exchange();
+      return result;
+    } catch (error) {
+      errorCode = error instanceof LlmError ? error.code : 'LLM_UNEXPECTED';
+      throw error;
     } finally {
       scope.dispose();
+      try {
+        request.onRequestComplete?.(tracker.observation(result, errorCode, scope.httpAttempts));
+      } catch (error) {
+        logger?.warn?.(`inference observer threw: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
   }
 
@@ -688,9 +741,6 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
     let content = '';
     let reasoning = '';
     let finishReason = '';
-    let promptTokens = 0;
-    let completionTokens = 0;
-    let cachedTokens = 0;
     let resolvedModel = model;
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
 
@@ -725,11 +775,7 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
           }
           if (chunk.error?.message) throw new LlmError(`LLM 流式响应错误：${chunk.error.message}`, 'LLM_STREAM');
           if (chunk.model) resolvedModel = chunk.model;
-          if (chunk.usage) {
-            promptTokens = chunk.usage.prompt_tokens ?? promptTokens;
-            completionTokens = chunk.usage.completion_tokens ?? completionTokens;
-            cachedTokens = cachedTokensFromUsage(chunk.usage) || cachedTokens;
-          }
+          if (chunk.usage) tracker.recordUsage(chunk.usage);
           const choice = chunk.choices?.[0];
           if (!choice) continue;
           if (choice.finish_reason) {
@@ -751,6 +797,7 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
           if (typeof delta.content === 'string' && delta.content.length > 0) {
             // TTFT: measured on the first token of this request, not on headers.
             tracker.firstToken(resolvedModel);
+            tracker.firstText();
             content += delta.content;
             request.onDelta?.(delta.content);
           }
@@ -789,13 +836,13 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
     if (!content.trim() && !toolCalls.length && !isIncompleteFinish(finishReason)) {
       throw new LlmError('LLM 返回了空响应', 'LLM_EMPTY');
     }
-    const metrics = tracker.done({ model: resolvedModel, promptTokens, completionTokens, cachedTokens });
+    const metrics = tracker.done(resolvedModel);
     return {
       content,
       reasoningContent: reasoning,
       toolCalls,
-      promptTokens,
-      completionTokens,
+      promptTokens: metrics.promptTokens,
+      completionTokens: metrics.completionTokens,
       cachedTokens: metrics.cachedTokens,
       ttftMs: metrics.ttftMs,
       latencyMs: metrics.latencyMs ?? 0,
@@ -823,6 +870,7 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
       model?: string;
       error?: { message?: string };
     };
+    if (json.usage) tracker.recordUsage(json.usage);
     if (json.error?.message) throw new LlmError(`LLM 返回错误：${json.error.message}`, 'LLM_HTTP');
     const choice = json.choices?.[0];
     const content = choice?.message?.content ?? '';
@@ -836,21 +884,17 @@ export function createLlmClient(configInput: Partial<LlmConfig> | undefined, log
     if (!content.trim() && !toolCalls.length && !isIncompleteFinish(choice?.finish_reason)) {
       throw new LlmError('LLM 返回了空响应', 'LLM_EMPTY');
     }
-    if (content) request.onDelta?.(content);
-    const promptTokens = json.usage?.prompt_tokens ?? 0;
-    const completionTokens = json.usage?.completion_tokens ?? 0;
-    const metrics = tracker.done({
-      model: json.model ?? model,
-      promptTokens,
-      completionTokens,
-      cachedTokens: cachedTokensFromUsage(json.usage),
-    });
+    if (content) {
+      tracker.firstText();
+      request.onDelta?.(content);
+    }
+    const metrics = tracker.done(json.model ?? model);
     return {
       content,
       reasoningContent: reasoning,
       toolCalls,
-      promptTokens,
-      completionTokens,
+      promptTokens: metrics.promptTokens,
+      completionTokens: metrics.completionTokens,
       cachedTokens: metrics.cachedTokens,
       ttftMs: metrics.ttftMs,
       latencyMs: metrics.latencyMs ?? 0,

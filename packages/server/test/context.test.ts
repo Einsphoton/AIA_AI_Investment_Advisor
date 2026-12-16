@@ -166,7 +166,7 @@ test('compactContext: 预算内的输入不压缩，且不改动入参', () => {
   assert.deepEqual(messages, snapshot, '输入数组与消息不得被就地修改');
 });
 
-test('compactContext: 超预算时压缩旧工具结果并丢弃最老整组，system 永不改动', () => {
+test('compactContext: 超预算时压缩旧工具结果并丢弃旧整组，system 永不改动', () => {
   const messages = budgetBustingConversation();
   const before = countMessagesTokens(messages);
   const budget = 4000;
@@ -177,7 +177,7 @@ test('compactContext: 超预算时压缩旧工具结果并丢弃最老整组，s
   assert.ok(result.afterTokens <= budget, `afterTokens=${result.afterTokens} > budget=${budget}`);
   assert.equal(result.compacted, true);
   assert.ok(result.shrunkenToolResults > 0, '更早的工具结果应被压缩');
-  assert.ok(result.droppedTurns > 0, '仍超预算时应丢弃最老的整组');
+  assert.ok(result.droppedTurns > 0, '仍超预算时应丢弃旧整组');
 
   // Rule 1: the system message survives unchanged, still first and unique.
   assert.equal(result.messages[0].role, 'system');
@@ -197,6 +197,22 @@ test('compactContext: 超预算时压缩旧工具结果并丢弃最老整组，s
     String(notes[0].content),
     `[历史压缩] 已省略 ${result.droppedTurns} 轮更早的推理与工具结果，如需请重新调用工具获取。`,
   );
+});
+
+test('compactContext: 小幅超限只压缩靠后的旧结果，保留缓存前缀及外部内容围栏', () => {
+  const messages = conversation(SYSTEM, specCount(4, { toolChars: 4000 }));
+  const tool = messages.find(message => message.tool_call_id === 'call_3')!;
+  tool.content = `<<UNTRUSTED_WEB_CONTENT>>${tool.content}<</UNTRUSTED_WEB_CONTENT>>`;
+  const budget = countMessagesTokens(messages) - 100;
+  const result = compactContext(messages, { budgetTokens: budget, outputReserveTokens: 0, minRecentTurns: 1 });
+  assert.equal(result.shrunkenToolResults, 1);
+  assert.equal(result.droppedTurns, 0);
+  const changedAt = messages.indexOf(tool);
+  assert.deepEqual(result.messages.slice(0, changedAt), messages.slice(0, changedAt));
+  assert.deepEqual(result.messages.slice(changedAt + 1), messages.slice(changedAt + 1));
+  assert.match(result.messages[changedAt]!.content!, /<<UNTRUSTED_WEB_CONTENT>>.*<<\/UNTRUSTED_WEB_CONTENT>>$/);
+  assert.ok(result.afterTokens <= budget);
+  assertNoOrphanTools(result.messages);
 });
 
 test('compactContext: 旧工具结果压缩到 ≤600 字并保留标记、工具名与 ok/fail', () => {

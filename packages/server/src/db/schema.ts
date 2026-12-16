@@ -345,7 +345,27 @@ export const SCHEMA_STATEMENTS: string[] = [
      prompt_tokens INTEGER NOT NULL DEFAULT 0,
      completion_tokens INTEGER NOT NULL DEFAULT 0,
      started_at TEXT NOT NULL,
-     finished_at TEXT
+     finished_at TEXT,
+     cache_session_id TEXT
+   )`,
+
+  `CREATE TABLE IF NOT EXISTS agent_inference_requests (
+     id INTEGER PRIMARY KEY,
+     run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+     turn INTEGER NOT NULL,
+     purpose TEXT NOT NULL,
+     model TEXT NOT NULL,
+     estimated_prompt_tokens INTEGER NOT NULL,
+     prompt_tokens INTEGER,
+     completion_tokens INTEGER,
+     cached_tokens INTEGER,
+     reasoning_tokens INTEGER,
+     ttft_ms INTEGER,
+     first_text_ms INTEGER,
+     latency_ms INTEGER NOT NULL,
+     http_attempts INTEGER NOT NULL,
+     finish_reason TEXT,
+     error_code TEXT
    )`,
 
   `CREATE TABLE IF NOT EXISTS agent_steps (
@@ -442,6 +462,7 @@ export const INDEX_STATEMENTS: string[] = [
   'CREATE INDEX IF NOT EXISTS idx_advice_outcomes_advised ON advice_outcomes(advised_at DESC)',
   'CREATE INDEX IF NOT EXISTS idx_advice_outcomes_status ON advice_outcomes(status)',
   'CREATE INDEX IF NOT EXISTS idx_runs_kind_started ON agent_runs(kind, started_at)',
+  'CREATE INDEX IF NOT EXISTS idx_inference_run ON agent_inference_requests(run_id, id)',
   'CREATE INDEX IF NOT EXISTS idx_steps_run ON agent_steps(run_id, idx)',
   'CREATE INDEX IF NOT EXISTS idx_messages_session ON chat_messages(session_id, created_at)',
   'CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at)',
@@ -489,6 +510,7 @@ export function migrateSchema(db: DatabaseSync): void {
   // 思考模型（DeepSeek reasoning）要求把 assistant 的思考轨迹回传；老库补列，
   // 否则续跑一个工具循环会在第一轮就 400。
   ensureColumn(db, 'agent_run_messages', 'reasoning_content', 'TEXT');
+  ensureColumn(db, 'agent_runs', 'cache_session_id', 'TEXT');
   // 定时任务数组（2026-10）：旧库只有单任务的 schedule_* 列，读取时迁移到这一列。
   ensureColumn(db, 'settings', 'schedules', "TEXT NOT NULL DEFAULT '[]'");
   // 打新结论的「胜率 + 预期收益」（2026-10 补）：只有 AI 分析会写，老库给 0 = 未评估。

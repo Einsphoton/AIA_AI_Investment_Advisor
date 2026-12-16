@@ -16,7 +16,9 @@ export interface MetricsTotals {
   totalTokens: number;
   /** Prompt tokens served from the provider's prompt/KV cache. */
   cachedTokens: number;
-  /** cachedTokens / promptTokens (0..1); null while unknown. */
+  /** Input tokens from requests where cache usage was reported. */
+  measuredCacheInputTokens: number;
+  /** cachedTokens / measuredCacheInputTokens (0..1); null while unknown. */
   cacheHitRate: number | null;
   /** Speed of the most recent request, tokens/s; null while unknown. */
   tokensPerSecond: number | null;
@@ -35,6 +37,7 @@ export const EMPTY_TOTALS: MetricsTotals = {
   completionTokens: 0,
   totalTokens: 0,
   cachedTokens: 0,
+  measuredCacheInputTokens: 0,
   cacheHitRate: null,
   tokensPerSecond: null,
   bestTtftMs: null,
@@ -54,6 +57,7 @@ export function summarizeMetrics(events: InferenceMetrics[]): MetricsTotals {
   let promptTokens = 0;
   let completionTokens = 0;
   let cachedTokens = 0;
+  let measuredCacheInputTokens = 0;
   let requests = 0;
   let tokensPerSecond: number | null = null;
   let bestTtftMs: number | null = null;
@@ -70,7 +74,10 @@ export function summarizeMetrics(events: InferenceMetrics[]): MetricsTotals {
     requests += 1;
     promptTokens += event.promptTokens;
     completionTokens += event.completionTokens;
-    cachedTokens += event.cachedTokens;
+    if (event.cacheReported !== false) {
+      cachedTokens += event.cachedTokens;
+      measuredCacheInputTokens += event.promptTokens;
+    }
     if (typeof event.tokensPerSecond === 'number' && Number.isFinite(event.tokensPerSecond)) {
       tokensPerSecond = event.tokensPerSecond;
     }
@@ -82,7 +89,8 @@ export function summarizeMetrics(events: InferenceMetrics[]): MetricsTotals {
     completionTokens,
     totalTokens: promptTokens + completionTokens,
     cachedTokens,
-    cacheHitRate: promptTokens > 0 ? Math.min(1, cachedTokens / promptTokens) : null,
+    measuredCacheInputTokens,
+    cacheHitRate: measuredCacheInputTokens > 0 ? Math.min(1, cachedTokens / measuredCacheInputTokens) : null,
     tokensPerSecond,
     bestTtftMs,
     worstTtftMs,

@@ -460,17 +460,17 @@ export async function runWatchlistAnalysis(context: PipelineContext): Promise<Ag
     type: item.type,
     source: item.source,
     price: item.price,
+    priceAt: item.priceAt,
     initialPrice: item.initialPrice,
     changeSinceAddedPct: item.initialPrice > 0 ? round(((item.price - item.initialPrice) / item.initialPrice) * 100) : 0,
     qualityScore: item.qualityScore,
     targetPrice: item.targetPrice,
     expectedReturn: item.expectedReturn,
     expectedReturnHorizon: item.expectedReturnHorizon,
-    thesis: item.thesis,
-    aiSummary: trimForPrompt(item.aiSummary, 240),
-    note: item.note,
+    thesis: trimForPrompt(item.thesis || item.aiSummary, 120),
+    ...(item.note ? { note: trimForPrompt(item.note, 100) } : {}),
     status: item.status,
-    retiredReason: item.retiredReason,
+    ...(item.retiredReason ? { retiredReason: trimForPrompt(item.retiredReason, 160) } : {}),
     retireStreak: item.retireStreak,
   }));
 
@@ -497,8 +497,9 @@ export async function runWatchlistAnalysis(context: PipelineContext): Promise<Ag
     '1) 用 web_search / get_news 按性格偏好检索候选（行业景气、财务特征、政策与主题）。',
     '2) 用 market_search 确认代码与市场，用 get_quote 初筛（流动性、估值、涨跌幅），明显不合格的直接淘汰。',
     '3) 对通过初筛的候选做深度分析（get_financials 三表至少 4 期 / get_series / get_fundamentals / get_fund_info / get_dividends / get_news）。**基本面判断必须基于财报数字**：营收与归母净利同比、毛利率与 ROE 的跨期方向、经营现金流与净利润是否匹配、资产负债率与商誉/应收风险。',
+    '同一阶段的独立取数请在一轮并发请求：先批量核对报价并筛选，再并发补齐入围标的所缺证据。已有数字可直接引用。既有标的的完整逻辑、前次报告与退役依据按 code、market、type 查询 list_watchlist。',
     `4) 对每个合格候选调用 upsert_watch_item（quality_score 0-100、target_price、expected_return、expected_return_horizon、thesis、ai_summary）；quality_score 低于 ${persona.qualityGate} 的不要写入；最多新增 ${settings.watchlistCandidateLimit} 个。`,
-    '4.1) **只对新候选做深度取数**：既有标的的价格与结论已在上面的「既有标的」里给出，不要为了复核它们重复调用 get_quote / get_series / get_financials；只有结论确实需要更新时才调用写工具。',
+    '4.1) 对新候选做深度取数。先用下方索引复核既有标的，只为结论过时、出现显著变化或证据不足的标的定向补查。只有结论确实需要更新时才调用写工具。',
     '4.2) **同一个只读工具连续失败两次就不要再来第三次**（尤其是 get_series / get_fundamentals 返回 no_data）：工具报错里会带「数据源尝试」列表，说明是哪个上游失败。此时应在报告中写明「数据缺失：<指标>——<失败原因>」并继续，用已有数据或其它来源（get_financials / get_news / web_search）替代。',
     '5) 给出 target_price / expected_return 时必须同时给出 expected_return_horizon（例如「6-12 个月」「1-3 年」），期限要与收益口径一致（短线题材不要写「1-3 年」）。',
     '5.1) 【重要】每确认一个候选就**立刻**调用 upsert_watch_item 写回，不要攒到最后统一写 —— 轮次预算有限，实测出现过「研究完候选但轮次用尽、一个字都没写回」的情况。先写回，再研究下一个。',
@@ -513,7 +514,7 @@ export async function runWatchlistAnalysis(context: PipelineContext): Promise<Ag
   const room = goalBudget(repo, 'watchlist-analysis', ['watchlist']) - estimateTokens(instructions) - 8;
   const goal = instructions + '\n' + fitIndex(existing, room,
     w => [w.market, w.type, w.code, w.price, w.qualityScore, w.status, w.retireStreak],
-    'list_watchlist（字段：市场、品种、代码、价格、质量分、状态、退役次数）');
+    'list_watchlist（字段：市场、品种、代码、价格、质量分、状态、退役次数）', 1200);
 
   const run = await agent.run({
     preparationStartedAt,

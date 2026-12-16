@@ -25,13 +25,14 @@ run-started  → ( step | progress | text | metrics | tool-call | tool-result | 
 
 任何阶段都可能插入 `error`；客户端必须容忍未知事件类型。
 
-> `metrics` 事件携带**单次 LLM 请求**的推理指标（`InferenceMetrics`）：每个 agent 轮次发两条
-> —— 首个 token 到达时 `phase='first-token'`（此时只有 `ttftMs`），请求结束时 `phase='done'`
-> （`promptTokens` / `completionTokens` / `cachedTokens` / `tokensPerSecond` / `latencyMs` 齐备）。
+> `metrics` 事件携带**单次逻辑 LLM 请求**的推理指标（`InferenceMetrics`）。首个流式 token 到达时发
+> `phase='first-token'`，收到完整响应后发 `phase='done'`。收尾与草稿确认也计入。
 > 计数口径是「单次请求」而不是累计值，整条流水线的合计由客户端把收到的 `done` 事件相加得到。
 > `cachedTokens`（KV / prompt cache 命中）同时兼容三种厂商口径：
 > OpenCode/OpenAI 的 `prompt_tokens_details.cached_tokens`、DeepSeek 的 `prompt_cache_hit_tokens`、
-> Anthropic 风格的 `cache_read_input_tokens`；并已钳制到不超过 `promptTokens`。
+> Anthropic 风格的 `cache_read_input_tokens`，并钳制到不超过 `promptTokens`。
+> `cacheReported=false` 表示该请求缺少缓存统计，计算命中率时跳过该请求。
+> `npm run agent:stats` 会读取已结束阶段的后台请求、HTTP 尝试次数、失败和缓存统计。
 > 前端把这些指标渲染在右下角可收起的全局推理面板里（`AgentActivityDock`）。
 
 > `POST /api/advice/generate` 与 `POST /api/agent/run-now` 会在**同一条流**里顺序跑多条流水线
@@ -121,7 +122,7 @@ run-started  → ( step | progress | text | metrics | tool-call | tool-result | 
 ## 4. 我的资产（/api/assets）
 
 > **Agent 治理（P0/P1）**：`Settings` 额外提供
-> - `llm.contextTokens`：上下文窗口（正整数，默认 48000）。输出上限为 `min(maxTokens, floor(contextTokens/4))`。每轮计入系统提示、工具定义与输出预留，优先压缩旧工具结果、整组移除更早历史。流水线仍超限时可精简最近的超长工具回复；不会截断用户任务。不可容纳时记录错误并停止发送。
+> - `llm.contextTokens`：上下文窗口（正整数，默认 48000）。输出上限为 `min(maxTokens, floor(contextTokens/4))`。每轮计入系统提示、工具定义和输出预留。超限时，从靠后的旧工具结果开始按需压缩，必要时移除完整的旧工具调用组，尽量保留可复用的请求前缀。流水线仍超限时可精简最近的超长工具回复。系统提示和用户任务完整保留，压缩后仍超限会记录错误并停止发送。
 > - `POST /api/assets/analyze` 的同一 SSE 流可以有多个 `run-started` / `run-finished` 批次；整个请求以 `done` 或连接关闭为准。详见[大组合与上下文预算](AGENT-OPTIMIZATION.md#大组合与上下文预算)。
 > - `toolPolicy`（`deny` + `requireWriteApproval`）与 `mcpServers`，详见 §9.2 / §9.3。
 >
