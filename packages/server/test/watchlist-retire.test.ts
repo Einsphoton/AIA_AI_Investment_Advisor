@@ -341,3 +341,31 @@ test('P3: 退役状态与次数随备份/恢复往返，且不参与建议候选
     closeAndRemove(repo, dir);
   }
 });
+
+test('复核退役标的时保留原逻辑、退役依据、价格时点和连续次数', async () => {
+  const { repo, dir } = tempRepo();
+  try {
+    for (let i = 0; i < 8; i++) {
+      const row = seedWatchItem(repo, { code: String(600000 + i), status: 'retired', retireStreak: 1 });
+      repo.updateWatchItem(row.id, { thesis: `历史逻辑${i}，` + '现金流'.repeat(60) });
+    }
+    const agent = stubAgent();
+    const run = agent.run;
+    let goal = '';
+    agent.run = request => {
+      goal = request.goal;
+      return run(request);
+    };
+    await runWatchlistAnalysis({ repo, agent, logger: silentLogger });
+    const table = JSON.parse(goal.split('\n').at(-1)!);
+    assert.equal(table.明细.length, 8);
+    for (const row of table.明细) {
+      const field = (key: string) => row[table.字段.indexOf(key)];
+      assert.equal(field('retiredReason'), '估值与趋势双弱');
+      assert.equal(field('retireStreak'), 1);
+      assert.equal(field('status'), 'retired');
+      assert.ok(field('priceAt'));
+      assert.ok(field('thesis').startsWith(`历史逻辑${Number(field('code')) - 600000}，`));
+    }
+  } finally { closeAndRemove(repo, dir); }
+});

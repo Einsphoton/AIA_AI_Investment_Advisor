@@ -868,10 +868,12 @@ const upsertWatchItem: RegisteredTool = {
       return fail('分析字段超出取值范围', 'bad_request', `请修正后重试：${rangeProblems.join('；')}。`);
     }
 
-    const resolved = await ds.resolveInstrument({ code, market, type });
+    const [resolved, quote, seriesResult] = await Promise.all([
+      ds.resolveInstrument({ code, market, type }),
+      ds.getQuote({ code, market, type }),
+      ds.getSeries({ code, market, type, range: '6m', interval: 'day' }),
+    ]);
     const name = str(args, 'name') || resolved?.value.name || code;
-    const quote = await ds.getQuote({ code, market, type });
-    const seriesResult = await ds.getSeries({ code, market, type, range: '6m', interval: 'day' });
     const price = quote?.value.price ?? 0;
     const now = new Date().toISOString();
 

@@ -103,3 +103,34 @@ test('大组合决策保持单个模拟账本，180 项用完整紧凑索引，�
     assert.deepEqual(ids, repo.listAssets().map(r => r.id));
   } finally { repo.close(); }
 });
+
+test('中等候选池超过完整明细上限后，仍能逐项核对逻辑、价格、收益和期限', async () => {
+  const { ctx, repo, requests } = fixture(0, 48000);
+  const now = new Date().toISOString();
+  try {
+    for (let i = 0; i < 8; i++) {
+      const id = `watch-${i}`;
+      repo.createWatchItem({ id, name: `测试${i}`, code: String(600000 + i), market: 'CN', type: 'stock', source: 'ai',
+        initialPrice: 10, initialPriceAt: now, price: 10, priceAt: now, prevClose: 10, dayChangePct: 0,
+        spark: [], note: '', createdAt: now });
+      repo.updateWatchItem(id, { targetPrice: 11 + i, expectedReturn: 10 + 10 * i, expectedReturnHorizon: '一年',
+        thesis: `逻辑${i}，` + '待核实'.repeat(60), aiSummaryAt: now });
+    }
+    await runAdvice(ctx);
+    const raw = requests[0].goal.split('自选标的：')[1];
+    const table = JSON.parse(raw);
+    assert.ok(estimateTokens(raw) <= 1200);
+    assert.equal(table.省略数, 0);
+    assert.equal(table.明细.length, 8);
+    for (const row of table.明细) {
+      const field = (key: string) => row[table.字段.indexOf(key)];
+      const i = Number(field('code')) - 600000;
+      assert.equal(field('targetPrice'), 11 + i);
+      assert.equal(field('expectedReturn'), 10 + 10 * i);
+      assert.equal(field('expectedReturnHorizon'), '一年');
+      assert.equal(field('priceAt'), now);
+      assert.equal(field('aiSummaryAt'), now);
+      assert.ok(field('thesis').startsWith(`逻辑${i}，`));
+    }
+  } finally { repo.close(); }
+});

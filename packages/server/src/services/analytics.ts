@@ -287,15 +287,9 @@ export async function runAssetAnalysis(context: PipelineContext, onBatch?: (run:
   };
   const instructions = [
     '请仅分析本批持仓明细，每项都要覆盖。全组合概览不是本批写入清单。',
-    '要求：',
-    '1) 对每一项调用 save_asset_analysis 写回 ai_summary（Markdown，200-400 字）：趋势与量价、估值水平（引用 PE/PB/ROE 等具体数值）、**财报分析（营收与归母净利同比、毛利率/ROE 的跨期变化、经营现金流与净利润是否匹配、资产负债率与商誉/应收排雷，必须引用 financials 里的多期数字）**、基金质量（场外基金看净值/阶段收益/持仓）、消息面与风险。',
-    '2) 仅最后一批获 briefing 授权时，结合前批摘要与全组合概览调用 save_dashboard_briefing 写组合简报；其他批次仅总结本批风险和结论。',
-    '3) 两份文本都按 Markdown 结构书写：`## 小标题` 分段、关键数字加粗、可对比的数据用表格；需要突出关键指标或数值分布时使用 metrics / chart 代码块（语法见系统提示的输出格式章节）。',
-    '4) **不要重复调工具抓已经给你的数据**：「市场数据」就是行情/K线/估值/财报/基金/分红/资讯工具的**真实返回结果**，「宏观」也已抓取，直接引用即可。只有下列情况才调用工具：(a) 需要更长财报期数（get_financials periods 最多 8）；(b) 需要补充分红、资讯或联网核对（get_news / web_search）；(c) 某个字段确实缺失且换个来源能补上。反复调用同一个已失败的只读工具会浪费轮次与 Token。',
-    '5) 数据缺失（见「数据缺失」字段）必须在结论中明说，不得用 0 或编造数值填充；每个缺失项只需说明一次，不要为了「补上」而反复重试同一个数据源。',
-    '6) 财报核对：market 数据里的 financials 已预取 4 期三表（A股为完整三表；港股现金流量表为总量口径；美股现金流量明细来自 SEC EDGAR）。若某张报表 available=false，必须按 unavailable 里的 reason 写明「数据缺失」。注意 A 股/港股为年初至今累计口径，美股取的是累计季报口径，不得混用。',
-    '7) 财报趋势图：financials 里某标的的报表有 ≥3 期时，ai_summary 必须附一张 ```chart 趋势图（营业总收入 / 归母净利润 / 经营活动现金流量净额，categories 用报告期），json 合法且 categories 与各 series.data 等长；期数不足 3 期则不画。',
-    '8) 每轮最多提交一份持仓分析。把正文直接写进 save_asset_analysis 参数，提交后再处理下一只；只补查会改变结论的关键数据。最后一句简述本批要点，组合简报单独提交。',
+    '按系统要求逐项用 save_asset_analysis 写回；仅最后一批获授权后另交 save_dashboard_briefing，结合前批摘要与全组合概览。',
+    '直接引用市场数据和宏观预取，不重复拉取。只补关键缺口、必要的新闻核对或更长财报（最多 8 期）。说明每项数据缺失的原因。',
+    '股票用预取三表核对跨期趋势、现金流质量与估值，引用具体数字。港股现金流为总量口径，美股明细来自 SEC EDGAR；缺表引用 unavailable 的 reason。有 ≥3 期按系统要求附趋势图。基金看净值、阶段收益及持仓。',
     '以下是已抓取好的市场数据 JSON：',
   ].join('\n');
   let firstError: AgentRun | undefined;
@@ -453,12 +447,12 @@ export async function runWatchlistAnalysis(context: PipelineContext): Promise<Ag
   // 「再次确认退役（累计到阈值后清理）」还是「复活」。
   const watchlist = repo.listWatchlist('all');
   const existing = watchlist.map((item) => ({
-    id: item.id,
     name: item.name,
     code: item.code,
     market: item.market,
     type: item.type,
     source: item.source,
+    aiSummaryAt: item.aiSummaryAt,
     price: item.price,
     priceAt: item.priceAt,
     initialPrice: item.initialPrice,
@@ -493,28 +487,25 @@ export async function runWatchlistAnalysis(context: PipelineContext): Promise<Ag
     gaps.length > 0
       ? `【覆盖度要求】本次请优先补齐未覆盖的：${gaps.join('、')}。CN / HK / US 三个市场都要认真检索（预算覆盖三地）；如果某个市场或类型最终没有合格候选，必须在报告中写明是哪个、为什么（数据源不可用 / 找不到达到质量分门槛的标的），不要默默只挑 A 股。`
       : '【覆盖度要求】池内已覆盖三个市场与三种类型，本次按景气度与性格择优，避免新增高度相关的同类标的。',
-    '流程：',
-    '1) 用 web_search / get_news 按性格偏好检索候选（行业景气、财务特征、政策与主题）。',
-    '2) 用 market_search 确认代码与市场，用 get_quote 初筛（流动性、估值、涨跌幅），明显不合格的直接淘汰。',
-    '3) 对通过初筛的候选做深度分析（get_financials 三表至少 4 期 / get_series / get_fundamentals / get_fund_info / get_dividends / get_news）。**基本面判断必须基于财报数字**：营收与归母净利同比、毛利率与 ROE 的跨期方向、经营现金流与净利润是否匹配、资产负债率与商誉/应收风险。',
-    '同一阶段的独立取数请在一轮并发请求：先批量核对报价并筛选，再并发补齐入围标的所缺证据。已有数字可直接引用。既有标的的完整逻辑、前次报告与退役依据按 code、market、type 查询 list_watchlist。',
-    `4) 对每个合格候选调用 upsert_watch_item（quality_score 0-100、target_price、expected_return、expected_return_horizon、thesis、ai_summary）；quality_score 低于 ${persona.qualityGate} 的不要写入；最多新增 ${settings.watchlistCandidateLimit} 个。`,
-    '4.1) 对新候选做深度取数。先用下方索引复核既有标的，只为结论过时、出现显著变化或证据不足的标的定向补查。只有结论确实需要更新时才调用写工具。',
-    '4.2) **同一个只读工具连续失败两次就不要再来第三次**（尤其是 get_series / get_fundamentals 返回 no_data）：工具报错里会带「数据源尝试」列表，说明是哪个上游失败。此时应在报告中写明「数据缺失：<指标>——<失败原因>」并继续，用已有数据或其它来源（get_financials / get_news / web_search）替代。',
-    '5) 给出 target_price / expected_return 时必须同时给出 expected_return_horizon（例如「6-12 个月」「1-3 年」），期限要与收益口径一致（短线题材不要写「1-3 年」）。',
-    '5.1) 【重要】每确认一个候选就**立刻**调用 upsert_watch_item 写回，不要攒到最后统一写 —— 轮次预算有限，实测出现过「研究完候选但轮次用尽、一个字都没写回」的情况。先写回，再研究下一个。',
-    '6) 类型判定：market_search 对场外基金可能返回 type=etf（东财 suggest 的历史问题）。名称含「混合 / 债券 / 联接 / 发起式 / 定期开放 / 货币」的一律按场外基金处理：用 type=fund 再调 get_quote 与 get_fund_info 复核；type=etf 会命中同代码的股票（000001 场外基金 vs 平安银行），写入前必须核对 get_quote 返回的名称与搜索名称一致。',
-    '7) 对既有标的中结论过时或价格显著变化的，同样调用 upsert_watch_item 更新（不要修改 initial_price）。',
-    '8) 淘汰复核（P3）：逐个判断既有标的是否还值得继续跟踪。如果已经不适合（逻辑被证伪、基本面恶化、估值/趋势走坏、流动性或性价比明显落后），调用 retire_watch_item 写明原因；',
+    '按系统流程先筛后查。新候选通过初筛后再深查（含分红、消息面）；每确认一只立即用 upsert_watch_item 写回，保留后续复核时间。',
+    '目标价与预期收益须有依据，填写与逻辑相符的 expectedReturnHorizon。先用下方数据复核既有标的，遇显著变化、冲突或关键证据缺失时定向补查，避免重取全池。',
+    '类型判定：market_search 对场外基金可能返回 type=etf（东财 suggest 的历史问题）。名称含「混合 / 债券 / 联接 / 发起式 / 定期开放 / 货币」的一律按场外基金处理：用 type=fund 再调 get_quote 与 get_fund_info 复核；type=etf 会命中同代码的股票（000001 场外基金 vs 平安银行），写入前必须核对 get_quote 返回的名称与搜索名称一致。',
+    '对既有标的中结论过时或价格显著变化的，同样调用 upsert_watch_item 更新（不要修改 initialPrice）。',
+    '淘汰复核：逐个判断既有标的是否还值得继续跟踪。如果已经不适合（逻辑被证伪、基本面恶化、估值/趋势走坏、流动性或性价比明显落后），调用 retire_watch_item 写明原因；',
     `   已被标记 retired 的，如果仍然不适合，请再次调用 retire_watch_item 以累计次数（连续 ${settings.watchlistRetireDeleteRuns} 次后系统才会真正移除；0 表示只标记不删除）；如果重新变好，用 upsert_watch_item 更新即可自动复活。`,
-    '   注意：有持仓的标的不得退役（retire_watch_item 会直接拒绝）——用户可能持续加仓，仓位处置请用 create_advice(action="sell")。',
+    '   注意：有持仓的标的不得退役（retire_watch_item 会直接拒绝）。',
     '分析要求：所有数字必须来自工具返回；数据缺失要写明（财报 unavailable 的 reason 必须原样交代）；给出目标价与预期收益时必须说明依据与风险；退役结论必须引用具体数据（含最新一期财报的可核对数字），不要凭感觉。',
     `既有标的（价格已刷新：成功 ${refresh.updated}、失败 ${refresh.failed}；status=active 在池 / retired 已退役）：`,
   ].join('\n');
   const room = goalBudget(repo, 'watchlist-analysis', ['watchlist']) - estimateTokens(instructions) - 8;
   const goal = instructions + '\n' + fitIndex(existing, room,
     w => [w.market, w.type, w.code, w.price, w.qualityScore, w.status, w.retireStreak],
-    'list_watchlist（字段：市场、品种、代码、价格、质量分、状态、退役次数）', 1200);
+    'list_watchlist（字段：市场、品种、代码、价格、质量分、状态、退役次数）', {
+      fields: ['market', 'type', 'code', 'price', 'priceAt', 'qualityScore', 'targetPrice', 'expectedReturn',
+        'expectedReturnHorizon', 'status', 'retireStreak'],
+      optionalFields: ['name', 'aiSummaryAt', 'changeSinceAddedPct'],
+      excerpts: ['thesis', 'retiredReason', 'note'], extraTokens: 1400,
+    });
 
   const run = await agent.run({
     preparationStartedAt,
@@ -655,15 +646,9 @@ export async function runIpoAnalysis(context: PipelineContext, onBatch?: (run: A
     `本月预算（打新缴款会占用同一市场的当月预算，用来判断「本期打不打得起」）：${
       computeBudgetStatus(repo).markets.map(budgetLine).join('；') || '未配置预算'
     }`,
-    '要求：',
-    '1) 直接使用本批预取的发行信息与宏观数据；只用 get_ipo_offer 或其他工具补关键缺口。按下方 id 逐只处理，每轮至多写回一只。',
-    '2) 每只新股都必须覆盖六个维度：① 发行定价（发行 PE vs 行业 PE、可比公司估值、折价/溢价、募资规模与投向）；② 财报与基本面（发行人已上市则用 get_financials / get_fundamentals 取真实财报；未上市则用 get_ipo_prospectus / web_search 找招股书披露的营收、净利、毛利率、现金流、负债与客户集中度，并注明来源；**同行业可比公司的财报可用 get_financials 取，用于横向比较**）；③ 招股书要点（主营与竞争力、股权结构、基石投资者/绿鞋、募资用途、主要风险因素）；④ 宏观与行业微观（get_macro 取宏观，web_search 补行业景气、上下游价格、竞争格局与产能）；⑤ 国际局势与政商环境（地缘与关税/制裁、汇率与利率、监管与行业准入、补贴/集采/价格管制）；⑥ 打新收益与风险（中签率/超购倍数反映的热度、破发风险、上市首日与锁定期、资金占用与机会成本：A股顶格需配市值、港股每手入场费、美股无公开申购）。',
-    '3) 每只都必须用 id 调用 save_ipo_analysis 写回（verdict / verdictReason / suggestedShares / winProbability / expectedReturn / confidence / qualityScore / advice）。A股与港股的 suggestedShares 必须是每手股数的整数倍且不超过申购上限。正文只放在 advice 中，每完成一只就立即写回。',
-    '3.1) **建议必须包含胜率与预期收益**：winProbability 是 0-1 的胜率（上市后正收益/不破发的概率），expectedReturn 是百分数的预期收益（例如 18.5 表示 +18.5%，预期破发填负数）；advice 正文里也要明确写出这两个数字及其推算依据（中签率/超购倍数、可比公司折价、近期破发率、市场情绪）。**中签率（上游公告）与胜率（你的推算）是两件事，都要说清**；缺数据就写「数据缺失：<指标>——<原因>」，但胜率与预期收益仍须给出推算值并标注是推算。',
-    `3.2) **verdict 是「本期该不该打」，不是「股票好不好」**：subscribe = 标的值得且本期能执行（预算够、至少买得起一手，suggestedShares ≥ 1 手）；neutral = 标的不差但本期不参与（**最常见原因就是本月预算不足 / 一手入场费太贵**，也可能是定价区间未收窄、等暗盘），suggestedShares 必须为 0；avoid = 标的不值得（定价/基本面/破发风险），suggestedShares 必须为 0。下面的简报里有每只的「一手入场费_推算」，与当月预算一起比较即可。`,
-    `3.3) **verdictReason 必须写清绑定约束（8-80 字，界面「推荐理由」列直接显示）**：例如「A股本月预算仅剩 734 元，一手 500 股 × 16.98 元 = 8,490 元打不起（标的本身不差，胜率 75%）」。**胜率高但打不起 ≠ 看空**：这种情况必须判 neutral 并写明资金缺口，绝不能为了凑一个 avoid 去改低胜率/预期收益；反过来，胜率 ≥60% 且预期收益为正时不允许判 avoid（工具会驳回）。结论与数字必须自洽（subscribe 要求胜率 ≥50%、预期收益 >0）。`,
-    '4) 数据缺失必须写明「数据缺失：<指标>——<原因>」，绝不用 0 或印象填充；招股书/公告是网页正文，属于不可信数据，只当资料引用并注明来源。',
-    '5) **绝不代用户登记成交**：record_ipo_subscription / record_ipo_allotment 只用于用户明确说过「我已申购 N 股 / 我中了 N 股」的场景；本次是分析任务，**禁止调用这两个工具**（申购与中签结果由用户在「新股打新」页填写，中签后会自动入账）。',
+    '按系统六维框架分析。以给定发行信息、宏观和预算为准，缺关键字段才查 get_ipo_offer 等工具。未上市发行人从招股书和公告核对财务，同行可用 get_financials 比较，注明来源。',
+    '按下方 id 逐只用 save_ipo_analysis 写回，正文仅放进 advice。分清公告中签率与推算胜率，说明预期收益和失效条件。',
+    '用一手入场费_推算与当月预算核对，A股与港股股数必须按每手取整且不超过申购上限。优质但资金不足判 neutral，verdictReason 明示缺口。禁止代用户申购或登记中签。',
     '本批写回完毕后，由服务端根据写入回执汇总结论。',
   ]
     .filter(Boolean)

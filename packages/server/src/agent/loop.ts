@@ -503,12 +503,9 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
   let stalled = false;
   let skippedCalls = 0;
   const failureCounts = new Map<string, number>();
-  /**
-   * `tool\u0000args` → how many times this exact read-only call already returned
-   * a result in this run (see the dedupe branch in `runCall`). Only successful
-   * calls are recorded, so a retry after a transient failure is still executed.
-   */
-  const repeatCounts = new Map<string, number>();
+  // Keep the original successful reply for this run only. A compressed or
+  // dropped reply can no longer be referenced by a bare “see above”.
+  const reads = new Map<string, { id: string; content: string; turn: number; count: number }>();
   /** Keys currently executing, so two identical calls in one batch cannot both run. */
   const reservedKeys = new Set<string>();
 
@@ -767,6 +764,9 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
       });
 
       const answered = new Set<string>();
+      const visibleResults = new Map(compacted.messages
+        .filter(message => message.role === 'tool')
+        .map(message => [message.tool_call_id, message.content]));
 
       /**
        * Executes one tool call and returns its transcript entry **without**
@@ -802,17 +802,7 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
           return { call, content: '[未执行] 本轮已提交危机评估。' };
         }
 
-        // D5: an identical read-only call already made in this run is answered
-        // from that first result instead of being executed — and paid for — again.
-        // The model legitimately re-requests data it was handed pre-fetched
-        // (measured: 12 of 17 read calls in one asset run duplicated the payload,
-        // 41% of that run's prompt tokens), and each repeat also re-added the full
-        // body to the transcript. Write tools are never short-circuited: a second
-        // identical `create_advice` is a real (if wrong) mutation attempt.
-        //
-        // `reservedKeys` covers the *same batch*: two identical calls emitted in one
-        // assistant message both start before either finishes, so the completed
-        // counter alone would let the duplicate through.
+        // Reserve in-flight reads too, since identical calls may share a batch.
         const dedupeKey = `${name}\u0000${canonicalArgs(rawArgs)}`;
         if (deferredCalls.has(dedupeKey)) {
           return { call, content: '[未再次执行] 同一写入已提交审批，请勿重复申请。' };
@@ -821,17 +811,23 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
           return { call, content: '[未再次执行] 相同参数已失败两次，请更换来源、纠正参数或声明数据缺失。' };
         }
         // A different symbol failing is new information; only a repeated failure is a stall.
-        if (!seenFailures.has(dedupeKey) && !repeatCounts.has(dedupeKey)) progressed = true;
         const dedupeEligible = riskOfTool(name) !== 'write';
-        const alreadyDone = dedupeEligible && repeatCounts.has(dedupeKey);
-        const alreadyReserved = dedupeEligible && !alreadyDone && reservedKeys.has(dedupeKey);
-        if (alreadyDone || alreadyReserved) {
-          const seen = (repeatCounts.get(dedupeKey) ?? 0) + 1;
-          if (alreadyDone) repeatCounts.set(dedupeKey, seen);
-          const content = `[未再次执行] 本次运行中 ${name} 已用完全相同的参数调用过，结果与上文一致，不再重复执行。请直接引用上文结果；如果你需要不同的数据，请改变参数（例如不同的代码、区间或报告期）。`;
+        const previous = dedupeEligible ? reads.get(dedupeKey) : undefined;
+        if (!seenFailures.has(dedupeKey) && !previous) progressed = true;
+        if (previous || reservedKeys.has(dedupeKey)) {
+          const restore = previous && previous.turn !== turns && visibleResults.get(previous.id) !== previous.content;
+          const content = restore ? previous.content : `[未再次执行] ${name} 参数相同，直接引用此前结果。`;
+          if (previous) {
+            previous.count++;
+            if (restore) {
+              previous.id = call.id;
+              previous.turn = turns;
+            }
+          }
+          const detail = restore ? '原结果已压缩，复用本次运行的完整回执' : '参数与之前完全相同，复用已有结果';
           const repeatStep = addStep(
             `跳过重复工具 ${name}`,
-            alreadyReserved ? '同一轮内的重复调用' : `与之前相同的调用（第 ${seen} 次）`,
+            previous ? `与之前相同的调用（第 ${previous.count} 次）` : '同一轮内的重复调用',
             { name, args: rawArgs },
           );
           safeEmit(request.sink, { type: 'tool-call', runId, id: call.id, name, args: parsedArgs });
@@ -841,9 +837,9 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
             id: call.id,
             name,
             ok: true,
-            summary: `跳过重复调用（${name}，参数未变）`,
+            summary: detail,
           });
-          finishStep(repeatStep, 'done', '参数与之前完全相同，复用已有结果', content);
+          finishStep(repeatStep, 'done', detail, content);
           return { call, content };
         }
         if (dedupeEligible) reservedKeys.add(dedupeKey);
@@ -891,13 +887,13 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
           // Portfolio reads made before a write may now be stale.
           if (!dedupeEligible) {
             successfulWrites.add(name);
-            for (const key of repeatCounts.keys()) {
-              if (/^(list_assets|get_asset|list_watchlist|get_budget|list_ipo_offers|get_ipo_offer)\x00/.test(key)) repeatCounts.delete(key);
+            for (const key of reads.keys()) {
+              if (/^(list_assets|get_asset|list_watchlist|get_budget|list_ipo_offers|get_ipo_offer)\x00/.test(key)) reads.delete(key);
             }
           }
           if (dedupeEligible) {
             reservedKeys.delete(dedupeKey);
-            repeatCounts.set(dedupeKey, (repeatCounts.get(dedupeKey) ?? 0) + 1);
+            reads.set(dedupeKey, { id: call.id, turn: turns, count: 1, content: outcome.content });
           }
         } else {
           // A failed call is not a reusable result: release the reservation so a

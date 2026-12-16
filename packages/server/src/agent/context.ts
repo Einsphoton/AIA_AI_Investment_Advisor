@@ -14,7 +14,7 @@
  *     is a user message in a chat and an assistant+tool group in a pipeline run
  *     (which has exactly one user message) — see {@link protectBoundary}.
  *  3. Shrink only as many older tool results as needed, starting closest to
- *     the protected window so the longest possible prefix remains reusable.
+ *     the protected window. Pipelines shorten web excerpts before structured data.
  *  4. Still over budget → drop complete older assistant-tool_calls groups,
  *     again working backwards, and place the notice at the first omission.
  *  5. The assistant↔tool pairing invariant is repaired **both ways**: orphan
@@ -405,13 +405,18 @@ export function compactContext(messages: LlmMessage[], options: CompactOptions):
   let droppedTurns = 0;
 
   if (beforeTokens > budget) {
-    // Leave the unchanged prefix alone whenever a later reply frees enough space.
+    // Keep exact financial statements, prices and write receipts available
+    // when a loose web excerpt alone can free the required space.
+    const candidates = work.slice(0, protectFrom).reverse().filter(message =>
+      message.role === 'tool' && (message.content?.length ?? 0) > AGENT_OLD_TOOL_RESULT_CHARS);
+    if (options.fitRecentTools) {
+      const web = (message: LlmMessage) => Number(message.content?.includes(WEB_FENCE[0]));
+      candidates.sort((a, b) => web(b) - web(a));
+    }
     let tokens = beforeTokens;
-    for (let index = protectFrom - 1; index >= 0 && tokens > budget; index -= 1) {
-      const message = work[index];
-      if (message.role !== 'tool') continue;
-      const content = typeof message.content === 'string' ? message.content : '';
-      if (content.length <= AGENT_OLD_TOOL_RESULT_CHARS) continue;
+    for (const message of candidates) {
+      if (tokens <= budget) break;
+      const content = message.content!;
       const excerpt = shrinkToolResult(content, message.name);
       const saved = estimateTokens(content) - estimateTokens(excerpt);
       if (saved <= 0) continue;

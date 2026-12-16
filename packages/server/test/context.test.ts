@@ -515,3 +515,18 @@ test('流水线：多轮推理轨迹过长可丢弃旧整组，不裁剪最新 r
   const huge = [{ role: 'user' as const, content: '指令'.repeat(4000) }];
   assert.ok(compactContext(huge, options).overflowTokens > 0);
 });
+
+test('流水线小幅超限优先摘录旧网页，保留完整财报和最新轮次', () => {
+  const messages = pipelineConversation(SYSTEM, 4, 3000);
+  const [web, financials] = messages.filter(m => m.role === 'tool');
+  web.name = 'web_search';
+  web.content = `<<UNTRUSTED_WEB_CONTENT>>${web.content}<</UNTRUSTED_WEB_CONTENT>>`;
+  financials.name = 'get_financials';
+  const result = compactContext(messages, {
+    budgetTokens: countMessagesTokens(messages) - 500, outputReserveTokens: 0, fitRecentTools: true,
+  });
+  assert.equal(result.shrunkenToolResults, 1);
+  assert.equal(result.overflowTokens, 0);
+  assert.match(result.messages[messages.indexOf(web)].content!, /已压缩.*<\/UNTRUSTED_WEB_CONTENT>>$/);
+  assert.deepEqual(result.messages.slice(messages.indexOf(financials)), messages.slice(messages.indexOf(financials)));
+});

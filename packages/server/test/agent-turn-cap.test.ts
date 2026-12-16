@@ -763,3 +763,39 @@ test('持续收到有效 token 可跨过空闲超时，终止帧没有 DONE 也�
     assert.ok(result.latencyMs > 330);
   } finally { await fake.stop(); }
 });
+
+test('被压缩的只读证据再次请求时恢复原文，同轮重复只回传一次', async () => {
+  const { registerToolProvider, unregisterToolProvider } = await import('../src/agent/tools.js');
+  const calls: number[] = [];
+  const prompts: LlmMessage[][] = [];
+  registerToolProvider({ id: 'replay-test', tools: () => [{
+    name: 'read_large', description: '读取长报告', source: 'test', risk: 'external',
+    parameters: { type: 'object', properties: { page: { type: 'number' } } },
+    async handler(args) {
+      calls.push(Number(args.page));
+      return { ok: true, summary: '已读取', content: '报'.repeat(5400) + `第${args.page}页原文末尾` };
+    },
+  }] });
+  const fake = await startFakeLlm(({ requestNo, body }, res) => {
+    prompts.push(body.messages as LlmMessage[]);
+    if (requestNo <= 2) return writeCalls(res, requestNo, [['read_large', { page: requestNo }]]);
+    if (requestNo === 3) return writeCalls(res, requestNo, [['read_large', { page: 1 }], ['read_large', { page: 1 }]]);
+    writeTextTurn(res, '已复核');
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    repo.saveSettings({ llm: { contextTokens: 16384, maxTokens: 2048 } });
+    const run = await runAgent(deps, { kind: 'custom', title: '回看原文', goal: '交叉核对两页' });
+    assert.equal(run.status, 'done', String(run.error));
+    assert.deepEqual(calls, [1, 2]);
+    assert.match(prompts[2].find(m => m.tool_call_id === 'call-1-0')!.content!, /已压缩/);
+    const original = prompts[1].at(-1)!.content!;
+    assert.match(original, /第1页原文末尾\s*<<\/UNTRUSTED_WEB_CONTENT>>$/);
+    assert.equal(prompts[3].at(-2)!.content, original);
+    assert.match(prompts[3].at(-1)!.content!, /未再次执行/);
+  } finally {
+    unregisterToolProvider('replay-test');
+    await fake.stop();
+    closeAndRemove(repo, dir);
+  }
+});

@@ -122,7 +122,7 @@ run-started  → ( step | progress | text | metrics | tool-call | tool-result | 
 ## 4. 我的资产（/api/assets）
 
 > **Agent 治理（P0/P1）**：`Settings` 额外提供
-> - `llm.contextTokens`：上下文窗口（正整数，默认 48000）。输出上限为 `min(maxTokens, floor(contextTokens/4))`。每轮计入系统提示、工具定义和输出预留。超限时，从靠后的旧工具结果开始按需压缩，必要时移除完整的旧工具调用组，尽量保留可复用的请求前缀。流水线仍超限时可精简最近的超长工具回复。系统提示和用户任务完整保留，压缩后仍超限会记录错误并停止发送。
+> - `llm.contextTokens`：上下文窗口（正整数，默认 48000）。输出上限为 `min(maxTokens, floor(contextTokens/4))`。每轮计入系统提示、工具定义和输出预留。超限时，流水线优先压缩旧的联网正文，同类结果从靠后的旧工具回复开始按需压缩，必要时移除完整的旧工具调用组。同次运行中再次请求已压缩的只读结果时，可复用原始回执，仍受本轮预算约束。流水线仍超限时可精简最近的超长工具回复。系统提示和用户任务完整保留，压缩后仍超限会记录错误并停止发送。
 > - `POST /api/assets/analyze` 的同一 SSE 流可以有多个 `run-started` / `run-finished` 批次；整个请求以 `done` 或连接关闭为准。详见[大组合与上下文预算](AGENT-OPTIMIZATION.md#大组合与上下文预算)。
 > - `toolPolicy`（`deny` + `requireWriteApproval`）与 `mcpServers`，详见 §9.2 / §9.3。
 >

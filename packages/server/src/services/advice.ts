@@ -218,18 +218,10 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
     `危机风险（最近一次危机评估）：${crisisLine}${
       crisisMeasures.length > 0 ? `；已触发的优先措施：${crisisMeasures.join('；')}` : ''
     }`,
-    '要求：',
-    '1) 每条建议必须调用 create_advice 写入（code / market / type / action / targetShares / targetPrice / reason / counterEvidence / invalidation / confidence）。',
-    '2) reason 必须引用具体数据（现价、估值、K 线位置、预算剩余、成本与盈亏）。',
-    '3) 允许零交易；无机会写 NO_ACTION，证据不足写 INSUFFICIENT_DATA，不调用写工具。优先处理：风险敞口过大、估值偏高/偏低、预算内的高质量机会。',
-    '先用随附的组合、挂单、风险和候选数据筛选。仅为拟交易或证据有冲突的标的深查；同一阶段独立取数一次并发发出。候选旧报告可用 list_watchlist 按 code、market、type 补查。拟交易标的仍须用 get_quote 核价。',
-    '4) 数据缺失要说明；不要给出没有数据支撑的目标价。',
-    '4.1) 交易单位与额度（系统会机械校验，报错请按提示改正）：A 股/场内基金买入必须是 100 股（份）的整数倍，科创板最小 200 股；卖出可清掉零股；美股 1 股起。',
-    '     按模拟可用现金扣除成本与同轮预占后确定数量。买入数量还须满足单标的仓位上限（含已持仓），按更严格的上限向下取合法交易单位；不足一手就等待。',
-    // 来源纪律：让建议可追溯，并让「跳过候选池」这件事在界面与理由里都可见。
-    '5) 来源纪律：卖出建议必须来自模拟持仓；买入建议优先来自「我的标的」（已过质量分门槛的候选池）或已持仓的加仓。',
-    '6) 打新登记和真实账户预算只用于研究资金压力，不扣减独立模拟余额。无法核实时说明缺失。',
-    '6.2) 【危机风险联动】建议必须与上面的危机风险档位一致：风险分高 / 阶段为衰退或危机时，降低新增买入金额与频次、提高现金与低波动资产（宽基 ETF / 高股息）比重、优先减持高波动 / 高估值 / 高相关持仓，并在 reason 里引用风险分或阶段；风险分低（扩张期）时不要因此放宽来源纪律与估值要求。这是**判断依据**，系统不会硬编码拦截买入 —— 取舍要写进每条建议的 reason。',
+    '先用已有研究、挂单和风险筛选，必要时按 code、market、type 查 list_watchlist。仅为入围和证据冲突的标的补查，缺数据要说明。',
+    '卖出限模拟持仓，买入优先在池标的或加仓。按模拟可用现金、单标的上限（含持仓与挂单）和交易单位向下取整，不足一手就等待。',
+    'reason 引用核实的现价、估值、K 线位置、可用余额、成本与盈亏。打新和真实预算只供研究资金压力，不扣减模拟余额。',
+    '【危机风险联动】风险档位用于判断，系统不会硬编码拦截买入。风险高或衰退时降低新增金额与频次，提高现金及低波动资产比重，优先减高波动、高估值或高相关持仓；扩张期也须核对估值与来源。reason 写明风险分或阶段如何影响选择。',
     `打新情况（无记录表示当前没有可打新标的或尚未分析）：${JSON.stringify(ipo)}`,
   ].join('\n');
   // One decision, one cash reservation ledger. Never split the orders into
@@ -238,10 +230,18 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
   const holdingRoom = Math.max(room / 2, room - estimateTokens(JSON.stringify(watchlist)));
   const portfolio = fitIndex(holdings, holdingRoom,
     h => [h.market, h.type, h.code, h.shares, h.avgCost, h.price, h.unrealizedPnlPct, h.marketValue, h.currency, h.priceAt],
-    'get_asset（字段：市场、品种、代码、份额、成本价、现价、浮盈亏%、市值、币种、报价时间）', 1200);
+    'get_asset（字段：市场、品种、代码、份额、成本价、现价、浮盈亏%、市值、币种、报价时间）', {
+      fields: ['market', 'type', 'code', 'name', 'shares', 'avgCost', 'price', 'unrealizedPnlPct', 'marketValue',
+        'currency', 'priceAt', 'qualityScore', 'targetPrice', 'expectedReturn', 'aiSummaryAt'],
+      excerpts: ['aiSummary', 'note'], extraTokens: 320,
+    });
   const candidates = fitIndex(watchlist, room - estimateTokens(portfolio),
     w => [w.market, w.type, w.code, w.price, w.qualityScore, w.priceAt],
-    'list_watchlist（字段：市场、品种、代码、价格、质量分、报价时间）', 1200);
+    'list_watchlist（字段：市场、品种、代码、价格、质量分、报价时间）', {
+      fields: ['market', 'type', 'code', 'price', 'priceAt', 'qualityScore', 'targetPrice', 'expectedReturn', 'expectedReturnHorizon'],
+      optionalFields: ['name', 'aiSummaryAt'],
+      excerpts: ['thesis'], extraTokens: 680,
+    });
   const goal = `${instructions}\n持仓（含成本与盈亏）：${portfolio}\n自选标的：${candidates}`;
 
   const run = await agent.run({
