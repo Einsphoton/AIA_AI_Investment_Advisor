@@ -29,6 +29,7 @@ import {
   type OptionSettings,
   type Persona,
   type ReportStyle,
+  type Quote,
 } from '@aia/shared';
 import type { AgentRuntime, EventSink, LoggerLike } from '../types/agent.js';
 import type { Repo } from '../types/repo.js';
@@ -37,11 +38,20 @@ import * as ds from '../datasources/registry.js';
 import { compactFinancials } from '../datasources/financials.js';
 import { mapLimit } from '../datasources/http.js';
 import { fundInfo } from '../datasources/fund.js';
-import { budgetLine, computeBudgetStatus } from '../agent/budget.js';
-import { fitIndex, goalBudget } from '../agent/request-budget.js';
+import { earningsChart } from '../agent/report-chart.js';
+import { assetReview } from './asset-review.js';
+import { assetEvidence } from '../agent/watchlist-context.js';
+import { ipoWindow } from './ipo-window.js';
+import { ipoCapacity, computeBudgetStatus } from '../agent/budget.js';
+import { fitIndex, goalBudget, reportBatchSize, writePlan } from '../agent/request-budget.js';
+import { shouldStopPipeline } from './pipeline-usage.js';
+import { tableIfSmaller } from '../agent/research-payload.js';
 import { estimateTokens } from '../agent/context.js';
 import { compactHolding, transactionsByAsset, computePosition, hasOpenPosition, round, sparkFrom, type CompactHolding } from '../agent/positions.js';
 import { executeTool, type AllowWrite } from '../agent/tools.js';
+import { conclusion, mark, researchSnapshot, validQuote, type ResearchSnapshot } from './research-evidence.js';
+import { reviewQueue, symbolKey } from './research-queue.js';
+import { readBook } from './paper.js';
 import { readBriefing } from './briefing.js';
 import { listIpoPayload, refreshIpoOffers } from './ipo.js';
 import { loadOptionChain, screenOptionCandidates } from './options.js';
@@ -51,13 +61,19 @@ export interface PipelineContext {
   repo: Repo;
   logger: LoggerLike;
   sink?: EventSink;
+  /** Fixed for the duration of a stage; batch counts can depend on actual payload sizes. */
+  stage?: { stage: number; stages: number };
+  /** One pipeline only; never authorizes a trade. */
+  snapshot?: ResearchSnapshot;
+}
+
+function batchProgress(context: PipelineContext, label: string, processed: number, items: number): void {
+  context.sink?.({ type: 'pipeline-progress', ...(context.stage ?? { stage: 1, stages: 1 }), label, processed, items });
 }
 
 const ASSET_PREFETCH_WINDOW = 12;
-const ASSET_BATCH_SIZE = 3;
 /** 单次打新分析最多处理多少只（控制提示词体积与轮次）。 */
 const MAX_IPO_OFFERS = 8;
-const IPO_BATCH_SIZE = 2;
 /** 单次期权卖权分析最多抓几条期权链（港股报告 6.7MB/标的，4 条已够覆盖主要担保来源）。 */
 const MAX_OPTION_UNDERLYINGS = 4;
 /** 每个标的预取多少个候选（明细让模型自己用 list_option_chain 查，避免提示词膨胀）。 */
@@ -82,7 +98,7 @@ export function safeSettings(repo: Repo): SafeSettings {
     return {
       persona: settings.persona,
       reportStyle: settings.reportStyle,
-      watchlistCandidateLimit: settings.watchlistCandidateLimit || DEFAULT_WATCHLIST_CANDIDATE_LIMIT,
+      watchlistCandidateLimit: settings.watchlistCandidateLimit ?? DEFAULT_WATCHLIST_CANDIDATE_LIMIT,
       watchlistRetireDeleteRuns:
         typeof settings.watchlistRetireDeleteRuns === 'number'
           ? settings.watchlistRetireDeleteRuns
@@ -191,10 +207,10 @@ export async function collectInstrumentData(
       accumNav: fund.accumNav,
       returns: fund.returns,
       allocation: fund.allocation,
-      topHoldings: fund.holdings.slice(0, 10),
+      topHoldings: tableIfSmaller(fund.holdings.slice(0, 10)),
     };
   }
-  if (dividends && dividends.value.length > 0) data.dividends = dividends.value.slice(0, 6);
+  if (dividends && dividends.value.length > 0) data.dividends = tableIfSmaller(dividends.value.slice(0, 6));
   if (dividends && dividends.warnings.length > 0) warnings.push(...dividends.warnings);
   if (news && news.value.length > 0) {
     data.news = news.value.map((item) => ({ title: item.title, source: item.source, publishedAt: item.publishedAt }));
@@ -221,7 +237,7 @@ export async function collectMacro(): Promise<Record<string, unknown>> {
   };
 }
 
-type AssetBrief = { 标的信息: CompactHolding; 市场数据: Record<string, unknown>; 数据缺失: string[] };
+type AssetBrief = { 自动财报图?: boolean; 标的信息: CompactHolding; 市场数据: Record<string, unknown>; 数据缺失: string[] };
 
 /** A single oversized provider response must not starve the rest of the portfolio.
  * Keep whole fields, prioritising statements and quotes; missing sections are retrievable. */
@@ -249,6 +265,7 @@ export async function runAssetAnalysis(context: PipelineContext, onBatch?: (run:
   sources = { collectInstrumentData, collectMacro }): Promise<AgentRun> {
   let preparationStartedAt = Date.now();
   const { repo, agent, logger, sink } = context;
+  const batchSize = reportBatchSize(repo, 'asset');
   const assets = repo.listAssets();
   const byAsset = transactionsByAsset(repo.listTransactions());
   const holdings = assets.map((asset) => compactHolding(asset, byAsset.get(asset.id) ?? []));
@@ -258,23 +275,18 @@ export async function runAssetAnalysis(context: PipelineContext, onBatch?: (run:
   const persona = PERSONA_MAP[settings.persona];
   const budget = safeBudget(repo);
   const limit = goalBudget(repo, 'asset-analysis', ['asset', 'briefing']);
+  const snapshot = context.snapshot ?? researchSnapshot();
   const byId = new Map(assets.map(row => [row.id, row]));
-  const overview = MARKETS.map(market => {
+  const overview = () => MARKETS.map(market => {
     const rows = pool.filter(h => h.market === market);
-    return { market, 数量: rows.length, 市值: round(rows.reduce((sum, h) => sum + h.marketValue, 0)),
+    const fallback = rows.filter(h => !snapshot.quotes.has(symbolKey(byId.get(h.id)!))).length;
+    return { market, 数量: rows.length, 沿用账本价数量: fallback, 市值: round(rows.reduce((sum, h) => sum + h.marketValue, 0)),
       主要仓位: rows.sort((a, b) => b.marketValue - a.marketValue).slice(0, 5).map(h => [h.code, h.marketValue]) };
   });
   logger.info(`asset analysis: ${pool.length} 项，单批目标预算 ${limit} tokens`);
   const macroPromise = pool.length ? sources.collectMacro().catch(() => ({ warnings: ['宏观数据不可用'] })) : null;
   const common = {
-    全组合概览: overview,
-    投资性格: {
-      id: persona.id,
-      label: persona.label,
-      guidance: persona.guidance,
-      qualityGate: persona.qualityGate,
-      riskLevel: persona.riskLevel,
-    },
+    投资性格: { id: persona.id, riskLevel: persona.riskLevel }, // 其余指引与门槛已在系统提示中。
     预算: budget.markets.map((market) => ({
       market: market.market,
       币种: market.currency,
@@ -287,9 +299,12 @@ export async function runAssetAnalysis(context: PipelineContext, onBatch?: (run:
   };
   const instructions = [
     '请仅分析本批持仓明细，每项都要覆盖。全组合概览不是本批写入清单。',
+    writePlan(repo, batchSize),
+    '同日复核沿用项已重新抓取且证据未变，不得重写。持仓明细为空时仅提交授权的组合简报。',
+    '首行写「结论：」，第二行独立写「新增敞口：允许」或「新增敞口：等待」。先独立估值，列报表期、口径、假设与反证，不照抄上轮预测。概览中沿用账本价项不视为本轮核价。',
     '按系统要求逐项用 save_asset_analysis 写回；仅最后一批获授权后另交 save_dashboard_briefing，结合前批摘要与全组合概览。',
-    '直接引用市场数据和宏观预取，不重复拉取。只补关键缺口、必要的新闻核对或更长财报（最多 8 期）。说明每项数据缺失的原因。',
-    '股票用预取三表核对跨期趋势、现金流质量与估值，引用具体数字。港股现金流为总量口径，美股明细来自 SEC EDGAR；缺表引用 unavailable 的 reason。有 ≥3 期按系统要求附趋势图。基金看净值、阶段收益及持仓。',
+    '新闻已给标题、时间与来源，只有会影响结论且标题不足才补查，合并同轮独立查询。三表仅列核心科目，需明细再 get_financials（最多 8 期）。不重拉已有数据。',
+    '股票用预取三表核对跨期趋势、现金流质量与估值，引用具体数字。港股现金流为总量口径，美股明细来自 SEC EDGAR；缺表引用 unavailable 的 reason。自动财报图=true 由服务端制图，不写图表。基金看净值、阶段收益及持仓。',
     '以下是已抓取好的市场数据 JSON：',
   ].join('\n');
   let firstError: AgentRun | undefined;
@@ -301,23 +316,44 @@ export async function runAssetAnalysis(context: PipelineContext, onBatch?: (run:
   // token packer can split a window further, but never discards its tail.
   for (let base = 0; base < Math.max(1, pool.length); base += ASSET_PREFETCH_WINDOW) {
     const rows = await mapLimit(pool.slice(base, base + ASSET_PREFETCH_WINDOW), 3, async (h): Promise<AssetBrief> => {
-      const holding = { ...h, aiSummary: trimForPrompt(h.aiSummary, 180), note: trimForPrompt(h.note, 120) };
+      const asset = byId.get(h.id)!;
+      // Keep the original thesis to challenge; do not seed the new forecast with the old target.
+      const holding = () => ({ ...h, aiSummary: trimForPrompt(asset.thesis, 120), note: trimForPrompt(h.note, 120) });
       try {
-        const { data, warnings } = await sources.collectInstrumentData(byId.get(h.id)!);
-        return { 标的信息: holding, 市场数据: data, 数据缺失: warnings };
+        const { data, warnings } = await sources.collectInstrumentData(asset);
+        const q = data.quote as Quote | undefined;
+        if (validQuote(asset, q)) {
+          snapshot.quotes.set(symbolKey(asset), q);
+          Object.assign(h, compactHolding(mark(asset, q), byAsset.get(asset.id) ?? []));
+        } else {
+          delete data.quote;
+          warnings.push('无有效新报价，账本估值仅作历史参考');
+        }
+        return { 标的信息: holding(), 市场数据: data, 数据缺失: warnings };
       } catch (error) {
-        return { 标的信息: holding, 市场数据: {}, 数据缺失: [`数据抓取失败：${String(error).slice(0, 200)}`] };
+        return { 标的信息: holding(), 市场数据: {}, 数据缺失: [`数据抓取失败：${String(error).slice(0, 200)}`] };
       }
     });
     const macro = await macroPromise;
+    const summary = overview();
+    const review = assetReview(repo, [common, summary, macro, settings.reportStyle, repo.getSettings().llm?.model]);
+    const reused = new Set<string>();
+    for (const row of rows) {
+      const asset = byId.get(row.标的信息.id)!;
+      if (macro && !(Array.isArray(macro.warnings) && macro.warnings.length) &&
+          review.check(asset, row.标的信息, row.市场数据, row.数据缺失)) reused.add(asset.id);
+      row.市场数据 = assetEvidence(row.市场数据);
+      if (earningsChart(row.市场数据)) row.自动财报图 = true;
+    }
     const shared = { ...common, 宏观: estimateTokens(JSON.stringify(macro)) > limit * 0.12
-      ? { warnings: ['宏观预取过大，请按需调用 get_macro'] } : macro };
+      ? { warnings: ['宏观预取过大，请按需调用 get_macro'] } : macro, 全组合概览: summary };
     do {
       const prefix = { ...shared, 批次: ++batch, 组合总数: pool.length, 已处理数量: processed };
-      const room = limit - estimateTokens(instructions) - estimateTokens(JSON.stringify(prefix)) - priorLimit - 120;
+      const currentLimit = Math.min(limit, goalBudget(repo, 'asset-analysis', ['asset', 'briefing']));
+      const room = currentLimit - estimateTokens(instructions) - estimateTokens(JSON.stringify(prefix)) - priorLimit - 120;
       const items: AssetBrief[] = [];
       let used = 0;
-      while (rows.length && items.length < ASSET_BATCH_SIZE) {
+      while (rows.length && items.length < batchSize) {
         const next = fitSingleAsset(rows[0], room);
         const size = estimateTokens(JSON.stringify(next)) + 1;
         if (items.length && used + size > room) break;
@@ -327,21 +363,37 @@ export async function runAssetAnalysis(context: PipelineContext, onBatch?: (run:
       }
       const end = processed + items.length;
       const publish = end === pool.length && !firstError;
-      const goal = instructions + '\n' + JSON.stringify({ ...prefix, 持仓数量: items.length,
-        ...(publish && prior.length ? { 前批摘要: prior } : {}), 持仓明细: items });
+      const pending = items.filter(row => !reused.has(row.标的信息.id));
+      const unchanged = items.filter(row => reused.has(row.标的信息.id)).map(({ 标的信息: h }) =>
+        ({ code: h.code, market: h.market, 复核沿用: trimForPrompt(byId.get(h.id)!.aiSummary, 180), 目标价: h.targetPrice, 质量分: h.qualityScore }));
+      const independent = pending.map(row => {
+        const { qualityScore, targetPrice, expectedReturn, aiSummary, ...position } = row.标的信息;
+        return { ...row, 标的信息: { ...position, 原逻辑待检验: aiSummary } };
+      });
+      const goal = instructions + '\n' + JSON.stringify({ ...prefix, 持仓数量: pending.length,
+        ...(publish && prior.length ? { 前批摘要: prior } : {}), ...(unchanged.length ? { 同日复核: unchanged } : {}), 持仓明细: independent });
       if (repo.getSettings().persona !== settings.persona) throw new Error('分析期间投资性格已变更，请重新分析');
-      last = await agent.run({ preparationStartedAt, kind: 'asset-analysis', goal, sink,
-        title: batch === 1 && publish ? 'AI 资产分析' : `AI 资产分析 · 第 ${batch} 批（${processed + 1}–${end}/${pool.length}）`,
+      const title = batch === 1 && publish ? 'AI 资产分析' : `AI 资产分析 · 第 ${batch} 批（${processed + 1}–${end}/${pool.length}）`;
+      batchProgress(context, title, processed, pool.length);
+      last = await agent.run({ preparationStartedAt, kind: 'asset-analysis', goal, sink, title, researchQuotes: snapshot.quotes,
         target: publish ? `assets:${items.length}` : `assets:batch:${batch}:${end}/${pool.length}`,
         allowWrites: publish ? ['asset', 'briefing'] : ['asset'],
       });
+      review.remember(last);
       onBatch?.(last);
       if (last.status === 'error') {
         firstError ??= last;
-        if (/^(已取消|未配置 API Key)|HTTP (401|402|403|404)\b/.test(last.error ?? '')) return last;
+        if (shouldStopPipeline(last.error)) return last;
       }
       processed = end;
-      prior.push(`第${batch}批：${last.summary.slice(0, 220)}`);
+      const batchSummary = last.summary;
+      const conclusions = items.map(({ 标的信息: h }) => {
+        const saved = repo.getAsset(h.id);
+        const text = saved?.aiSummaryAt !== byId.get(h.id)?.aiSummaryAt || reused.has(h.id)
+          ? saved?.aiSummary || saved?.thesis : undefined;
+        return `${h.code}：${trimForPrompt(text || batchSummary, 62)}`;
+      });
+      prior.push(`第${batch}批：${conclusions.join('；')}`);
       while (prior.length && estimateTokens(JSON.stringify(prior)) > priorLimit) prior.shift();
       preparationStartedAt = Date.now();
     } while (rows.length);
@@ -389,35 +441,83 @@ export async function runAssetAnalysis(context: PipelineContext, onBatch?: (run:
 
 /* ────────────────────────── watchlist analysis ─────────────────────────── */
 
-/** Refreshes prices/sparklines for existing watchlist items (initialPrice untouched). */
-export async function refreshWatchlistPrices(context: PipelineContext): Promise<{ updated: number; failed: number }> {
+/** Reserve at most half the slots for live exposures. Advance the other slots
+ * even on failed fetches: a broken symbol must not starve the rest of the pool. */
+export function refreshQueue<T extends { id: string }>(rows: T[], priority: (item: T) => boolean, cursor: string, size = MAX_WATCH_REFRESH) {
+  const sorted = [...rows].sort((a,b) => a.id.localeCompare(b.id));
+  const pinned = sorted.filter(priority).slice(0, Math.floor(size / 2));
+  const rest = sorted.filter(row => !pinned.includes(row));
+  const start = Math.max(0, rest.findIndex(row => row.id.localeCompare(cursor) > 0));
+  const rotating = [...rest.slice(start), ...rest.slice(0, start)].slice(0, size - pinned.length);
+  // Interleave the two lanes so even a slow provider advances the cursor.
+  const items = rotating.flatMap((row, index) => index < pinned.length ? [pinned[index], row] : [row]);
+  items.push(...pinned.slice(rotating.length));
+  return { items, next: rotating.at(-1)?.id, rotating };
+}
+
+export async function refreshWatchlistPrices(context: PipelineContext,
+  priority: (row: Pick<AssetRow, 'market' | 'type' | 'code'>) => boolean = () => false): Promise<{ updated: number; failed: number }> {
   const { repo, logger } = context;
-  const items = repo.listWatchlist().slice(0, MAX_WATCH_REFRESH);
+  const rows = repo.listWatchlist();
+  const snapshot = context.snapshot ?? researchSnapshot();
+  for (const row of rows) snapshot.refresh.set(symbolKey(row), '未取');
+  const cursor = 'research.watchlist.cursor';
+  const chartCursor = 'research.watchlist.chartCursor';
+  // Cheap quotes have their own rotating budget. A missing sparkline must
+  // never discard a good quote. Bound the tail on a degraded provider.
+  const { items, rotating } = refreshQueue(rows, priority, repo.getKv(cursor) ?? '', 160);
+  const priced = new Set<string>();
+  const deadline = Date.now() + 45_000;
   let updated = 0;
   let failed = 0;
-  await mapLimit(items, 3, async (item) => {
+  let processed = 0;
+  let lastStarted = 0;
+  await mapLimit(items, 5, async (item, index) => {
+    if (Date.now() >= deadline) return;
+    lastStarted = Math.max(lastStarted, index + 1);
+    const key = symbolKey(item);
+    snapshot.refresh.set(key, '失败');
     try {
-      const [quote, series] = await Promise.all([
-        ds.getQuote({ code: item.code, market: item.market, type: item.type }),
-        ds.getSeries({ code: item.code, market: item.market, type: item.type, range: '6m', interval: 'day' }),
-      ]);
-      if (!quote) {
+      const symbol = { code: item.code, market: item.market, type: item.type };
+      const quote = await ds.getQuote(symbol);
+      if (!quote || !validQuote(item, quote.value) || !validQuote({ ...symbol, priceAt: snapshot.quotes.get(key)?.updatedAt }, quote.value)) {
         failed += 1;
         return;
       }
-      repo.updateWatchItem(item.id, {
+      const saved = repo.updateWatchItem(item.id, {
         price: quote.value.price,
-        priceAt: new Date().toISOString(),
+        priceAt: quote.value.updatedAt,
         prevClose: quote.value.prevClose,
         dayChangePct: quote.value.changePct,
-        spark: series ? sparkFrom(series.value.points) : item.spark,
       });
+      if (!saved) { failed++; return; }
+      priced.add(item.id);
+      snapshot.quotes.set(key, quote.value);
+      snapshot.refresh.set(key, quote.warnings.length ? '降级' : '成功');
       updated += 1;
     } catch (error) {
       failed += 1;
       logger.warn(`watchlist price refresh failed for ${item.code}: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      if (++processed % 20 === 0 || processed === items.length) batchProgress(context, '标的批量核价', processed, items.length + 1);
     }
   });
+  const started = new Set(items.slice(0, lastStarted));
+  const advanced = rotating.findLast(item => started.has(item))?.id;
+  if (advanced) repo.setKv(cursor, advanced);
+  // Spend the deadline on quote coverage first; sparklines are optional UI
+  // data and must not block workers or advance the cursor if never attempted.
+  const charts = refreshQueue(items.filter(item => priced.has(item.id)), priority, repo.getKv(chartCursor) ?? '');
+  const chartStarts = new Set<string>();
+  await mapLimit(charts.items, 5, async item => {
+    if (Date.now() >= deadline) return;
+    chartStarts.add(item.id);
+    const { code, market, type } = item;
+    const series = await ds.getSeries({ code, market, type, range: '6m', interval: 'day' }).catch(() => null);
+    if (series?.value.points.length) repo.updateWatchItem(item.id, { spark: sparkFrom(series.value.points) });
+  });
+  const lastChart = charts.rotating.findLast(item => chartStarts.has(item.id));
+  if (lastChart) repo.setKv(chartCursor, lastChart.id);
   return { updated, failed };
 }
 
@@ -442,11 +542,30 @@ export async function runWatchlistAnalysis(context: PipelineContext): Promise<Ag
   const { repo, agent, logger, sink } = context;
   const settings = safeSettings(repo);
   const persona = PERSONA_MAP[settings.persona];
-  const refresh = await refreshWatchlistPrices(context);
+  // No need to request a full portfolio page just to check retirement eligibility.
+  // The write tool still checks the live ledger before accepting a retirement.
+  const byAsset = transactionsByAsset(repo.listTransactions());
+  const snapshot = context.snapshot ?? researchSnapshot();
+  const assets = repo.listAssets();
+  const holdings = assets.filter(asset => computePosition(byAsset.get(asset.id) ?? []).shares > 0);
+  const held = new Set(holdings.map(symbolKey));
+  const bySymbol = new Map(holdings.map(a => [symbolKey(a), a]));
+  const paper = readBook(repo, settings.persona);
+  const exposed = new Set(paper.accounts.flatMap(a => a.positions.map(p => symbolKey({ market: a.market, ...p }))));
+  for (const order of paper.orders) if (order.status === 'pending') exposed.add(symbolKey(order));
+  const refresh = await refreshWatchlistPrices({ ...context, snapshot }, row => held.has(symbolKey(row)) || exposed.has(symbolKey(row)));
   // 退役标的也要进 prompt：模型需要看到退役原因与已累计次数，才能决定
   // 「再次确认退役（累计到阈值后清理）」还是「复活」。
   const watchlist = repo.listWatchlist('all');
-  const existing = watchlist.map((item) => ({
+  const reviewCursor = 'research.watchlist.reviewCursor';
+  const queue = reviewQueue(watchlist, new Set([...held, ...exposed]), repo.getKv(reviewCursor) ?? '', Date.now(), snapshot, holdings);
+  const existing = queue.items.map(({ row: item, trigger }) => ({
+    trigger, dayChangePct: item.dayChangePct,
+    核价: snapshot.refresh.get(symbolKey(item)) ?? '未取',
+    来源: snapshot.quotes.get(symbolKey(item))?.source,
+    持仓研究: bySymbol.has(symbolKey(item)) ? [bySymbol.get(symbolKey(item))!.aiSummaryAt, bySymbol.get(symbolKey(item))!.targetPrice, conclusion(bySymbol.get(symbolKey(item))!)] : null,
+    held: held.has(symbolKey(item)),
+    paperExposure: exposed.has(symbolKey(item)),
     name: item.name,
     code: item.code,
     market: item.market,
@@ -479,7 +598,6 @@ export async function runWatchlistAnalysis(context: PipelineContext): Promise<Ag
   ];
 
   const instructions = [
-    '请按用户投资性格挖掘新的候选标的，复核既有标的，并淘汰不再适合继续跟踪的标的。',
     `候选数量上限：${settings.watchlistCandidateLimit} 个（本次允许新增）。质量分门槛：${persona.qualityGate}。`,
     // 市场/类型多样性：预算覆盖 CN/HK/US 三个市场，行情与财报数据源对三者都可用，
     // 因此不允许只挖 A 股；只有数据源真的不可用时才可跳过（必须在报告里说明）。
@@ -487,24 +605,28 @@ export async function runWatchlistAnalysis(context: PipelineContext): Promise<Ag
     gaps.length > 0
       ? `【覆盖度要求】本次请优先补齐未覆盖的：${gaps.join('、')}。CN / HK / US 三个市场都要认真检索（预算覆盖三地）；如果某个市场或类型最终没有合格候选，必须在报告中写明是哪个、为什么（数据源不可用 / 找不到达到质量分门槛的标的），不要默默只挑 A 股。`
       : '【覆盖度要求】池内已覆盖三个市场与三种类型，本次按景气度与性格择优，避免新增高度相关的同类标的。',
-    '按系统流程先筛后查。新候选通过初筛后再深查（含分红、消息面）；每确认一只立即用 upsert_watch_item 写回，保留后续复核时间。',
-    '目标价与预期收益须有依据，填写与逻辑相符的 expectedReturnHorizon。先用下方数据复核既有标的，遇显著变化、冲突或关键证据缺失时定向补查，避免重取全池。',
-    '类型判定：market_search 对场外基金可能返回 type=etf（东财 suggest 的历史问题）。名称含「混合 / 债券 / 联接 / 发起式 / 定期开放 / 货币」的一律按场外基金处理：用 type=fund 再调 get_quote 与 get_fund_info 复核；type=etf 会命中同代码的股票（000001 场外基金 vs 平安银行），写入前必须核对 get_quote 返回的名称与搜索名称一致。',
-    '对既有标的中结论过时或价格显著变化的，同样调用 upsert_watch_item 更新（不要修改 initialPrice）。',
-    '淘汰复核：逐个判断既有标的是否还值得继续跟踪。如果已经不适合（逻辑被证伪、基本面恶化、估值/趋势走坏、流动性或性价比明显落后），调用 retire_watch_item 写明原因；',
-    `   已被标记 retired 的，如果仍然不适合，请再次调用 retire_watch_item 以累计次数（连续 ${settings.watchlistRetireDeleteRuns} 次后系统才会真正移除；0 表示只标记不删除）；如果重新变好，用 upsert_watch_item 更新即可自动复活。`,
-    '   注意：有持仓的标的不得退役（retire_watch_item 会直接拒绝）。',
-    '分析要求：所有数字必须来自工具返回；数据缺失要写明（财报 unavailable 的 reason 必须原样交代）；给出目标价与预期收益时必须说明依据与风险；退役结论必须引用具体数据（含最新一期财报的可核对数字），不要凭感觉。',
-    `既有标的（价格已刷新：成功 ${refresh.updated}、失败 ${refresh.failed}；status=active 在池 / retired 已退役）：`,
+    `本轮优先检索 ${[...MARKETS].sort((a,b) => byMarket[a] - byMarket[b])[0]} 的池外机会，先并行检索再筛选。可零新增，勿凑数。`,
+    '入围再深查（含分红、消息面）。新增前必须先收到同品种 get_quote、get_series，股票另需 get_financials、场外基金另需 get_fund_info；收到后再写入，独立报告可同轮提交。目标价、预期收益须说明依据和风险，期限填 expectedReturnHorizon。',
+    '按真实持仓、模拟敞口或挂单（paperExposure）、异常变化与研究时间排查；未变项沿用可核实依据。优先找出原逻辑失效、目标价已达或有替代机会的标的。',
+    'market_search 可能将场外基金误标 etf，导致同代码串股。名称含混合/债券/联接/发起式/定期开放/货币的，按 type=fund 用 get_quote 与 get_fund_info 复核；写入前报价名称必须与搜索一致。',
+    '先做完筛选与复核，再集中提交变更。同一标的只写一次。纯写入轮全部成功即由服务端汇总并结束；若仍须分批，务必在该轮写入参数设 continueReview=true。无变更简述原因。',
+    '持仓研究依次为日期、目标价、结论。独立复核估值差异，勿机械对齐；核价失败或未取不能视为无变化，报告首行写结论，第二行独立写「新增敞口：允许」或「新增敞口：等待」。',
+    '仅复核下表，不分页扫池，不为未入队项补价。冲突或关键缺口定向补查；结论过时或价格显著变化用 upsert_watch_item 更新。财报 unavailable 的 reason 原样说明。',
+    '逻辑证伪、基本面恶化、估值或趋势走坏、流动性或性价比明显落后时，用 retire_watch_item 写明依据，必须引用最新财报等可核对数字。held=true 有真实持仓，禁止退役，不必重查全仓。',
+    `retired 仍不合适须再次 retire_watch_item（连续 ${settings.watchlistRetireDeleteRuns} 次后移除，0 只标不删），重新认可用 upsert_watch_item 复活。`,
+    `服务端已筛查 ${watchlist.length} 项，行情取回 ${refresh.updated}、失败 ${refresh.failed}、未取 ${watchlist.length - refresh.updated - refresh.failed}（含退役）。以 priceAt 为准，抓取不等于最新。真实持仓 ${held.size} 项，模拟敞口另计。`,
+    `本轮只研究 ${existing.length} 项及少数池外候选，另有 ${queue.deferredAlerts} 个触发项留待后续。不得声称已深查全池。`,
+    '池外先检索，择优核价，不做行情海选。最多核价 12 个不同标的，深查最有希望的 2–3 个。最多 4 轮取证，随后仅提交变更或写 NO_ACTION 并简述依据。',
+    '既有标的本轮队列（held 仅指真实持仓，paperExposure 含模拟挂单）：',
   ].join('\n');
   const room = goalBudget(repo, 'watchlist-analysis', ['watchlist']) - estimateTokens(instructions) - 8;
   const goal = instructions + '\n' + fitIndex(existing, room,
-    w => [w.market, w.type, w.code, w.price, w.qualityScore, w.status, w.retireStreak],
-    'list_watchlist（字段：市场、品种、代码、价格、质量分、状态、退役次数）', {
-      fields: ['market', 'type', 'code', 'price', 'priceAt', 'qualityScore', 'targetPrice', 'expectedReturn',
-        'expectedReturnHorizon', 'status', 'retireStreak'],
+    w => [w.market, w.type, w.code, w.price, w.qualityScore, w.status, w.retireStreak, w.held, w.paperExposure, w.核价, w.trigger],
+    'list_watchlist（字段：市场、品种、代码、价格、质量分、状态、退役次数、真实持仓、模拟敞口、核价、触发原因）', {
+      fields: ['market', 'type', 'code', 'trigger', '核价', '来源', '持仓研究', 'dayChangePct', 'price', 'priceAt', 'qualityScore', 'targetPrice', 'expectedReturn',
+        'expectedReturnHorizon', 'status', 'retireStreak', 'held', 'paperExposure'],
       optionalFields: ['name', 'aiSummaryAt', 'changeSinceAddedPct'],
-      excerpts: ['thesis', 'retiredReason', 'note'], extraTokens: 1400,
+      excerpts: ['thesis', 'retiredReason', 'note'], extraTokens: 2350,
     });
 
   const run = await agent.run({
@@ -513,12 +635,15 @@ export async function runWatchlistAnalysis(context: PipelineContext): Promise<Ag
     title: 'AI 标的分析',
     goal,
     target: `watchlist:${watchlist.length}`,
+    researchQuotes: snapshot.quotes,
+    maxTurns: 7,
     sink,
     allowWrites: ['watchlist'],
   });
   logger.info(`watchlist analysis run ${run.id} finished (${run.status}) after ${run.turns} turns`);
 
   if (run.status !== 'done') return run;
+  if (queue.next) repo.setKv(reviewCursor, queue.next);
   // 模型只负责「判断」，清理由代码按规则执行（不交给模型自己删）。
   try {
     const swept = await sweepRetiredWatchItems(context, run.id);
@@ -542,7 +667,7 @@ export async function runWatchlistAnalysis(context: PipelineContext): Promise<Ag
  * 事实喂给模型，再让模型用 get_ipo_prospectus / web_search / get_macro / 同行业可比
  * 公司的财报去补「招股书、宏观、行业、国际局势、政商环境」这些需要联网的维度。
  *
- * 只分析**还能行动**的标的（招股中 / 待申购 / 待上市）；已上市的留给页面复盘，不占轮次。
+ * 只分析**还能行动**的标的（招股中 / 待申购）；截止后留给页面复盘，不占轮次。
  */
 export async function runIpoAnalysis(context: PipelineContext, onBatch?: (run: AgentRun) => void): Promise<AgentRun> {
   let preparationStartedAt = Date.now();
@@ -560,12 +685,12 @@ export async function runIpoAnalysis(context: PipelineContext, onBatch?: (run: A
     logger.warn(`ipo refresh before analysis failed: ${refreshNote}`);
   }
 
-  // 2) 取可行动标的：招股中 / 待申购 / 待上市，按申购截止日升序（最紧急的先分析）。
-  const payload = listIpoPayload(repo, { limit: MAX_IPO_OFFERS });
-  const actionable = payload.items.filter((item) => item.status !== 'listed');
-  const selected = actionable.length > 0 ? actionable : payload.items.slice(0, MAX_IPO_OFFERS);
-
-  logger.info(`ipo analysis: ${selected.length} 只可申购/待上市新股（库内共 ${payload.items.length}）`);
+  // Filter before limiting: an old offer must never crowd out an open one.
+  const payload = listIpoPayload(repo, { limit: Number.MAX_SAFE_INTEGER });
+  const selected = payload.items.filter(item => !item.subscription && ['open', 'upcoming'].includes(ipoWindow(item)))
+    .sort((a, b) => Number(ipoWindow(a) === 'upcoming') - Number(ipoWindow(b) === 'upcoming') ||
+      a.subscribeEnd!.localeCompare(b.subscribeEnd!) || a.uid.localeCompare(b.uid)).slice(0, MAX_IPO_OFFERS);
+  logger.info(`ipo analysis: ${selected.length} 只招股中/待申购新股（库内共 ${payload.items.length}）`);
 
   if (selected.length === 0) {
     // 空集不是错误：把「没有可打新标的」作为结论落一次 run，用户能在历史里看到原因。
@@ -574,16 +699,15 @@ export async function runIpoAnalysis(context: PipelineContext, onBatch?: (run: A
       kind: 'ipo-analysis',
       title: 'AI 打新分析',
       goal: [
-        '库内当前没有任何打新标的，因此本次没有可分析的标的。',
+        '没有日期可核实且尚未登记的招股中或待申购新股。',
         `刷新情况：${refreshNote}`,
         payload.warnings.length > 0 ? `数据源警告：${payload.warnings.join('；')}` : '',
-        '请在总结中说明：当前没有可申购的新股，以及下一次应该何时刷新（例如 A股工作日 9:00 后 / 港股招股期内）。不要编造任何标的信息。',
       ]
         .filter(Boolean)
         .join('\n'),
       target: 'ipo:0',
       sink,
-      allowWrites: ['ipo'],
+      allowWrites: [],
     });
     onBatch?.(run);
     return run;
@@ -591,6 +715,7 @@ export async function runIpoAnalysis(context: PipelineContext, onBatch?: (run: A
 
   const macro = await collectMacro().catch(() => ({ items: [], indices: [], warnings: ['宏观数据不可用'] }));
 
+  const batchSize = reportBatchSize(repo, 'ipo');
   const briefs = selected.map((item) => ({
     id: item.id,
     code: item.code,
@@ -599,7 +724,7 @@ export async function runIpoAnalysis(context: PipelineContext, onBatch?: (run: A
     market: item.market,
     exchange: item.exchange,
     board: item.board,
-    status: item.status,
+    status: ipoWindow(item) === 'open' ? 'subscribing' : 'upcoming',
     发行价_原币: item.issuePrice,
     价格区间下限: item.priceLow,
     价格区间上限: item.priceHigh,
@@ -640,12 +765,11 @@ export async function runIpoAnalysis(context: PipelineContext, onBatch?: (run: A
 
   const instructions = [
     '请对以下新股逐个完成打新分析，并给出「是否申购、申购多少」的结论。',
+    writePlan(repo, batchSize),
     refreshNote,
     payload.lastRefreshAt ? `上次刷新时间：${payload.lastRefreshAt}` : '尚未有刷新记录。',
     payload.warnings.length > 0 ? `数据源警告：${payload.warnings.join('；')}` : '',
-    `本月预算（打新缴款会占用同一市场的当月预算，用来判断「本期打不打得起」）：${
-      computeBudgetStatus(repo).markets.map(budgetLine).join('；') || '未配置预算'
-    }`,
+    '仅招股期内可建议申购，未开始只能观察。同一市场共用预算；可用金额已扣除其他建议和登记，同批多笔须合计核对，已有建议替换而非累加。',
     '按系统六维框架分析。以给定发行信息、宏观和预算为准，缺关键字段才查 get_ipo_offer 等工具。未上市发行人从招股书和公告核对财务，同行可用 get_financials 比较，注明来源。',
     '按下方 id 逐只用 save_ipo_analysis 写回，正文仅放进 advice。分清公告中签率与推算胜率，说明预期收益和失效条件。',
     '用一手入场费_推算与当月预算核对，A股与港股股数必须按每手取整且不超过申购上限。优质但资金不足判 neutral，verdictReason 明示缺口。禁止代用户申购或登记中签。',
@@ -659,18 +783,20 @@ export async function runIpoAnalysis(context: PipelineContext, onBatch?: (run: A
   const shared = estimateTokens(packedMacro) <= limit * 0.15 ? packedMacro : '宏观预取过长，关键缺口按需使用 get_macro。';
   let firstError: AgentRun | undefined;
   let last: AgentRun | undefined;
-  for (let start = 0; start < briefs.length; start += IPO_BATCH_SIZE) {
-    const rows = briefs.slice(start, start + IPO_BATCH_SIZE);
-    const batch = Math.floor(start / IPO_BATCH_SIZE) + 1;
+  for (let start = 0; start < briefs.length; start += batchSize) {
+    const rows = briefs.slice(start, start + batchSize);
+    const batch = Math.floor(start / batchSize) + 1;
     const end = start + rows.length;
-    const title = briefs.length <= IPO_BATCH_SIZE ? 'AI 打新分析' : `AI 打新分析 · 第 ${batch} 批（${start + 1}–${end}/${briefs.length}）`;
-    const goal = `${instructions}\n宏观数据：${shared}\n${JSON.stringify({ 批次: batch, 新股明细: rows })}`;
+    const title = briefs.length <= batchSize ? 'AI 打新分析' : `AI 打新分析 · 第 ${batch} 批（${start + 1}–${end}/${briefs.length}）`;
+    const details = rows.map(row => ({ ...row, 本笔可用预算: ipoCapacity(repo, row.market, repo.getIpoOffer(row.id)?.uid) }));
+    const goal = `${instructions}\n宏观数据：${shared}\n${JSON.stringify({ 批次: batch, 新股明细: details })}`;
+    batchProgress(context, title, start, briefs.length);
     last = await agent.run({ preparationStartedAt, kind: 'ipo-analysis', title, goal, sink,
       target: `ipo:batch:${batch}:${end}/${briefs.length}`, allowWrites: ['ipo'] });
     onBatch?.(last);
     if (last.status === 'error') {
       firstError ??= last;
-      if (/^(已取消|未配置 API Key)|HTTP (401|402|403|404)\b/.test(last.error ?? '')) return last;
+      if (shouldStopPipeline(last.error)) return last;
     }
     preparationStartedAt = Date.now();
   }
@@ -1018,14 +1144,14 @@ async function buildOptionBrief(input: {
         delayed: snapshot.delayed,
         warnings: snapshot.warnings.slice(0, 6),
       },
-      可用到期日: snapshot.expiries.slice(0, 8).map((group) => ({
+      可用到期日: tableIfSmaller(snapshot.expiries.slice(0, 8).map((group) => ({
         到期日: group.expiry,
         剩余天数: group.daysToExpiry,
         合约数: group.contracts,
         平值IV: group.atmIv,
-      })),
-      覆盖式卖Call候选: covered.candidates.slice(0, MAX_OPTION_CANDIDATES).map(compactOptionCandidate),
-      现金担保卖Put候选: secured.candidates.slice(0, MAX_OPTION_CANDIDATES).map(compactOptionCandidate),
+      }))),
+      覆盖式卖Call候选: tableIfSmaller(covered.candidates.slice(0, MAX_OPTION_CANDIDATES).map(compactOptionCandidate)),
+      现金担保卖Put候选: tableIfSmaller(secured.candidates.slice(0, MAX_OPTION_CANDIDATES).map(compactOptionCandidate)),
       筛选说明: [...new Set([...covered.warnings, ...secured.warnings])].slice(0, 8),
     };
   } catch (error) {

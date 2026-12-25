@@ -15,6 +15,7 @@
  *
  * Owner: agent-engine.
  */
+import { ipoWindow } from '../services/ipo-window.js';
 import { localMonth } from '../db/util.js';
 import { computeBudgetStatus as computePortfolioBudget } from '../services/portfolio.js';
 import type { BudgetStatus, MarketBudgetStatus } from '@aia/shared';
@@ -46,7 +47,7 @@ export function budgetLine(status: MarketBudgetStatus): string {
 }
 
 /** Reserve only unbooked obligations. An allotted IPO already in the ledger is not charged twice. */
-export function stockReservations(repo: Repo, market: MarketBudgetStatus['market'], code: string, batchId: string) {
+export function stockReservations(repo: Repo, market: MarketBudgetStatus['market'], code: string, batchId: string, replacingIpo?: string) {
   let cash = 0, shares = 0;
   for (const item of repo.listAdvice({ status: 'pending' })) {
     if (item.market !== market) continue;
@@ -63,8 +64,46 @@ export function stockReservations(repo: Repo, market: MarketBudgetStatus['market
     if (contract.strategy === 'cash_secured_put') cash += contract.collateral;
     else if (contract.underlyingCode === code) shares += contract.multiplier * contract.contracts;
   }
+  // A registration replaces the recommendation; a booked allotment is already
+  // charged in the ledger. Re-pricing the same recommendation replaces, not adds.
+  const offers = repo.listIpoOffers({ market, limit: Number.MAX_SAFE_INTEGER });
+  const prices = new Map(offers.map(o => [o.uid, o.issuePrice || o.priceHigh]));
+  const registered = new Set<string>();
   for (const ipo of repo.listIpoSubscriptions()) {
-    if (ipo.market === market && ipo.status === 'allotted' && !ipo.transactionId) cash += ipo.allottedShares * ipo.price + ipo.fee;
+    if (ipo.market !== market) continue;
+    registered.add(ipo.offerUid);
+    if (ipo.status === 'applied') {
+      const price = ipo.price || prices.get(ipo.offerUid);
+      cash += price && price > 0 ? ipo.appliedShares * price + ipo.fee : Infinity;
+    }
+    if (ipo.status === 'allotted' && !ipo.transactionId) cash += ipo.allottedShares * ipo.price + ipo.fee;
+  }
+  // Also reserve pending approval requests. A pending revision and the last
+  // approved decision are alternatives for one offer, never two subscriptions.
+  const drafts = new Map<string, number>();
+  for (const args of repo.pendingIpoArgs()) {
+    try {
+      const a = JSON.parse(args);
+      if (String(a.verdict).trim().toLowerCase() === 'subscribe' && Number(a.suggestedShares) > 0) {
+        drafts.set(a.id, Math.max(drafts.get(a.id) ?? 0, Number(a.suggestedShares)));
+      }
+    } catch { /* Invalid drafts cannot execute. */ }
+  }
+  for (const offer of offers) {
+    const quantity = Math.max(offer.verdict === 'subscribe' ? offer.suggestedShares : 0, drafts.get(offer.id) ?? 0);
+    if (!quantity || registered.has(offer.uid) || offer.uid === replacingIpo || ipoWindow(offer) !== 'open') continue;
+    const price = prices.get(offer.uid)!;
+    cash += price > 0 ? quantity * price : Infinity;
   }
   return { cash, shares };
+}
+
+/** Shared across batches, restarts and approvals; no ephemeral, double-counted reservation ledger. */
+export function ipoCapacity(repo: Repo, market: MarketBudgetStatus['market'], replacingIpo?: string) {
+  const budget = computeBudgetStatus(repo).markets.find(m => m.market === market);
+  if (!budget) return;
+  const reserved = stockReservations(repo, market, '', 'review:ipo', replacingIpo).cash;
+  if (!Number.isFinite(reserved)) return;
+  return { reserved, available: Math.max(0, Math.floor((budget.remaining - reserved + 1e-8) * 100) / 100),
+    currency: budget.currency, enforced: repo.getSettings().enforceBudget !== false };
 }

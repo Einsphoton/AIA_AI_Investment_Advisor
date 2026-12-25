@@ -174,3 +174,37 @@ test('空账户可开始模拟，风险指标缺样本不视为超标；损坏�
   a.history[2].equity = 0;
   assert.match(reserve(book, order('B', 1))!, /估值记录异常/);
 });
+
+test('核价试算与最终风控共用额度：挂单、费用、整手、回撤与可卖持仓', async () => {
+  const { quoteCapacity } = await import('../src/services/paper.js');
+  const book = makeBook(), account = book.accounts[0];
+  const cap = (price = 100) => quoteCapacity(book, 'US', 'stock', 'A', price, day(30))!;
+  assert.equal(cap().buyMax, 20);
+  assert.equal(book.orders.length, 0);
+  account.cash = 1000;
+  assert.equal(cap().buyMax, 9);
+  assert.equal(reserve(book, order('B', 5)), null);
+  assert.equal(cap().buyMax, 4);
+  assert.equal(reserve(book, order('A', 4)), null);
+  assert.equal(cap().buyMax, 0);
+  book.orders.length = 0;
+  account.positions.push({ code: 'A', type: 'stock', shares: 5, price: 100 });
+  assert.equal(cap().sellMax, 5);
+  assert.equal(cap().buyMax, 0);
+  account.history = flat(31);
+  account.history[30].equity = 8000;
+  assert.match(cap().block!, /回撤/);
+  assert.equal(cap().sellMax, 5);
+  account.market = 'CN'; account.history = []; account.positions = []; account.cash = 10000;
+  assert.equal(quoteCapacity(book, 'CN', 'stock', '600001', 11, day(30))!.buyMax, 100);
+  assert.equal(quoteCapacity(book, 'CN', 'stock', '688001', 11, day(30))!.buyMax, 0);
+});
+
+test('模拟预占分币种显示，未成交的卖单不能释放买入额度', async () => {
+  const { orderReceipt } = await import('../src/services/paper.js');
+  const text = orderReceipt([{...order('601899',200),market:'CN',limit:24.86},
+    {...order('00151',2000),market:'HK',limit:2.355}, {...order('00001',100,'sell'),market:'HK',limit:40}]);
+  assert.match(text,/4976\.97 CNY/);
+  assert.match(text,/4714\.71 HKD/);
+  assert.doesNotMatch(text,/9691|合计/);
+});

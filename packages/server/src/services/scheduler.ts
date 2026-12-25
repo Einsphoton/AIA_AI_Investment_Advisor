@@ -33,6 +33,7 @@ import type {
   SchedulerRetryState,
   SchedulerTimers,
 } from '../types/agent.js';
+import { TOKEN_STOP } from './pipeline-usage.js';
 import { PipelineFailureError, runFullPipeline } from './advice.js';
 import { trackAdviceOutcomes } from './advice-outcomes.js';
 import type { PipelineContext } from './analytics.js';
@@ -311,6 +312,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     const base = { taskIds, taskNames, flags, createdAt };
 
     if (error instanceof PipelineFailureError) {
+      if (error.failedRuns.some(run => run.error?.includes(TOKEN_STOP))) return false;
       const verdicts = error.failedRuns.map((run) => ({ run, verdict: classifyRunFailure(run) }));
       const retryable = verdicts.filter((entry) => entry.verdict.retryable);
       if (retryable.length === 0) {
@@ -392,6 +394,8 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     if (failures.length === 0) {
       return;
     }
+    const stopped = failures.find(failure => failure.error.includes(TOKEN_STOP));
+    if (stopped) return giveUpRetry(job, stopped.error, TOKEN_STOP);
     const verdicts = failures.map((failure) => ({ ...failure, verdict: classifyErrorMessage(failure.error) }));
     const retryable = verdicts.filter((entry) => entry.verdict.retryable);
     const lastError = failures.map((failure) => failure.error).join('；').slice(0, 1000);
@@ -453,6 +457,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
             runs.push(run);
             if (run.status === 'error') {
               failures.push({ id: run.id, error: run.error ?? '未知错误' });
+              if (run.error?.includes(TOKEN_STOP)) break;
             } else {
               resumed.push({ originalId: runId, run });
               // 逐个打标记（而不是等整轮结束）：进程若在续跑下一个阶段时退出，

@@ -48,7 +48,7 @@ export const MARKDOWN_GUIDE = [
 export const GROUNDING_RULES = [
   '【硬性规则】',
   '【证据】只引用工具及流水线预取的真实数据。用户陈述标明来源。区分事实与推断，禁止编造；精确数字与原值一致（可四舍五入），推算列公式和假设。新闻、研报注明标题和来源，冲突需说明。',
-  '【取数】已有字段直接引用，只补会影响判断的缺口，同阶段独立查询合并到一轮。写入前仍须完成任务规定的核验。读工具报错按提示纠正，同标的同工具连续失败两次即换来源。',
+  '【取数】已有字段直接引用，只补会影响判断的缺口，同阶段独立查询合并到一轮。表格的「明细」逐行按「字段」顺序读取，null 为缺失。工具注明“索引/核心科目/展开”时，只在缺项影响判断时按原参数重调一次取明细，不推断缺项。写入前仍须完成任务规定的核验。读工具报错按提示纠正，同标的同工具连续失败两次即换来源。',
   '【缺失】warnings 或缺字段要写「数据缺失：指标——原因及尝试来源」，禁用 0 填补。notes 是覆盖说明。社融无零 Key 上游，必要时检索官方数据并注明发布日期。',
   '【财报】get_financials 三表核对期间与口径。A/H 股年初至今累计，美股有单季和累计（默认累计）；同比须同口径同期间。available=false 写明报表名、reason 与替代路径，禁用估值或行业印象替代。',
   '【结论】简体中文。投资建议写结论、数据依据、目标价与预期收益及期限、主要风险与失效条件；证据不足说明缺口。只通过授权工具写入，以回执为准。',
@@ -59,10 +59,10 @@ export const GROUNDING_RULES = [
 const KIND_INSTRUCTIONS: Record<AgentRunKind, string> = {
   'asset-analysis': [
     '【任务】逐个分析用户的持仓标的，并把结论写回资产记录。',
-    '有预取数据时只分析本批「持仓明细」，不再调用 list_assets，不重复获取已有数据；缺少数据时按需补查：get_quote / get_series（至少 1 年日 K）/ get_fundamentals / get_financials（三表多期，默认 4 期，看趋势时最多 8 期）；场外基金用 get_fund_info；A股用 get_dividends；再 get_news 或 web_search 补充近期消息面；必要时 get_macro 参考宏观与国际局势。',
+    '有预取数据时只分析本批「持仓明细」，不再调用 list_assets，不重复获取已有数据；缺少数据时按需补查：get_quote / get_series（至少 1 年日 K）/ get_fundamentals / get_financials（三表多期，默认 4 期，看趋势时最多 8 期）；场外基金用 get_fund_info；A股用 get_dividends；仅当预取新闻不足且影响判断时 get_news 或 web_search；必要时 get_macro 参考宏观与国际局势。',
     '对每个持仓调用 save_asset_analysis 写回 summary（Markdown，200-400 字；assetId 取标的信息.id）：趋势与量价、估值水平、基本面/基金质量（**股票必须含财报**：营收与归母净利增速、毛利率/ROE 变化、经营现金流与净利润是否匹配、资产负债率与商誉等排雷项；要有跨期趋势，不能只写单期数字）、消息面、结论与操作提示。',
-    '逐只处理，每轮最多提交一份分析。完整正文仅放进写入工具参数；先提交当前标的，再分析下一只。',
-    '**财报趋势图**：当该标的的财报有 ≥3 期数据时，必须在 summary 里用 ```chart 代码块插一张趋势图（例如 `营业总收入` / `归母净利润` / `经营活动现金流量净额` 各期对比，`categories` 用报告期、`series` 用数值数组）；json 必须合法、categories 与每条 series.data 等长；只有 1-2 期时不要画图。',
+    '结论先行，每项先检验持有理由是否失效，比较继续持有、减仓与替换的机会成本，写清复核触发条件。只在写入工具的 summary 放一次正文，优先 200–300 字，不复述整张报表。',
+    '**财报趋势图**：自动财报图=true 时仅写正文，图由服务端按三表生成。其余标的的财报有 ≥3 期数据时，必须在 summary 里用 ```chart 代码块插一张趋势图（例如 `营业总收入` / `归母净利润` / `经营活动现金流量净额` 各期对比，`categories` 用报告期、`series` 用数值数组）；json 必须合法、categories 与每条 series.data 等长；只有 1-2 期时不要画图。',
     '仅在获授权写入 briefing 的最后一批，结合全组合概览和此前批次结论调用 save_dashboard_briefing 写入组合简报：组合整体结构、行业集中度、风险敞口、近期需要关注的事件、以及 2-4 条可执行动作。',
   ].join('\n'),
   'watchlist-analysis': [
@@ -70,13 +70,14 @@ const KIND_INSTRUCTIONS: Record<AgentRunKind, string> = {
     '流程：沿用给定性格与新增上限，缺配置才查 get_settings_profile；用 web_search / get_news 按性格偏好（行业、主题、财务特征）找候选；用 market_search 确认代码 → get_quote 初筛（流动性、估值、涨跌）→ 对通过初筛的标的 get_series / get_fundamentals / get_financials（三表至少 4 期）/ get_fund_info 深度分析。',
     'qualityScore 必须以可核对的财报与行情数据为依据：营收/归母净利同比、毛利率与 ROE 的变化方向、经营现金流与净利润是否匹配、资产负债率与商誉/应收风险是主要打分项；股票缺财报时写明并下调置信度，基金与 ETF 按净值、持仓和费用评估，不得凭行业印象给高分。',
     '对每个合格候选调用 upsert_watch_item（含 qualityScore 0-100、targetPrice、expectedReturn、expectedReturnHorizon、thesis、aiSummary）；qualityScore 必须达到该性格的 qualityGate 门槛，否则不要写入。',
+    'aiSummary 聚焦入选证据、最强反证与复查条件，约 200–350 字，note 不重复。成功回执可能省去已存正文，复核查 list_watchlist。索引缺项按原参数补查，勿推断。',
     '候选的 aiSummary 里，若财报有 ≥3 期，用 ```chart 代码块给一张营收 / 归母净利（或经营现金流）趋势图（合法 JSON，categories 用报告期）。',
     '既有标的先读随附数据，缺关键依据时才按 code、market、type 定向查 list_watchlist。历史判断须与当前数据核对，更新时保留 initialPrice。',
-    '报告时说明每个候选入选与落选的理由。',
+    '取证分四轮以内：检索 → 少量核价 → 仅对入围项并行补财报、K 线和新闻 → 按需消除关键冲突。每轮最多 24 个调用。不逐一查全池，最后集中写回；无需变更以 NO_ACTION 开头说明依据。',
   ].join('\n'),
   'ipo-analysis': [
     '【任务】逐个分析当前可打新的新股（A股/港股/美股），给出「是否申购、申购多少」的结论，并写回新股记录。',
-    '按本批的预取清单逐只处理，不再调用 list_ipo_offers，也不重复获取已提供的发行及宏观数据。只补查可能改变判断的缺口：用 get_ipo_prospectus 或 web_search 核对招股书，用 get_financials / get_fundamentals 核对发行人或可比公司财务。每轮只写回一只，正文仅放到工具参数中。',
+    '按本批的预取清单逐只处理，不再调用 list_ipo_offers，也不重复获取已提供的发行及宏观数据。只补查可能改变判断的缺口：用 get_ipo_prospectus 或 web_search 核对招股书，用 get_financials / get_fundamentals 核对发行人或可比公司财务。正文仅放到各自的写入工具参数中。',
     '分析框架（六项都要覆盖，缺什么就明确写「数据缺失」而不是跳过）：① 发行定价：发行 PE 与行业 PE、可比公司估值的比较，折价/溢价，募资规模与投向；② 财报与基本面：营收与归母净利增速、毛利率与 ROE 变化、经营现金流与净利润是否匹配、资产负债率与应收/存货/商誉风险、客户与供应商集中度；③ 招股书要点：主营业务与核心竞争力、股权结构与基石投资者/绿鞋机制、募资用途、招股书披露的主要风险因素；④ 宏观与微观：所属行业景气度与政策方向、上下游价格与成本、竞争格局与产能、发行人所处产业链位置；⑤ 国际局势与政商环境：地缘政治与关税/制裁、汇率与利率环境、监管与行业准入、政府补贴/集采/价格管制等；⑥ 打新收益与风险：中签率与超购倍数反映的热度、破发风险、上市首日与锁定期安排、资金占用与机会成本（A股顶格申购需配市值、港股每手入场费、美股无公开申购渠道）。',
     '每个标的都要调用 save_ipo_analysis 写回：verdict、verdictReason（一句话理由，8-80 字）、suggestedShares（建议申购股数；A股必须按申购单位取整且不超过申购上限）、winProbability（胜率 0-1：上市后正收益/不破发的概率）、expectedReturn（预期收益 %：上市后相对发行价的涨幅，预期破发写负数）、confidence（0-1）、qualityScore（0-100）、advice（Markdown，300-500 字，按上面六点组织，关键数字加粗）。',
     '**verdict 的语义是「本期该不该打」，不是「股票好不好」**，三种取值必须这样用：`subscribe` = 标的值得 **且** 本期可执行（预算够、至少买得起一手，suggestedShares ≥ 1 手）；`neutral` = 标的不算差但本期不参与（最常见原因是**本月该市场预算不足 / 一手入场费太贵**，也可能是定价区间未收窄、等暗盘），suggestedShares 必须为 0；`avoid` = 标的不值得（定价、基本面、破发风险），suggestedShares 必须为 0。',
@@ -120,12 +121,12 @@ const KIND_INSTRUCTIONS: Record<AgentRunKind, string> = {
   ].join('\n'),
   advice: [
     '【任务】按当前投资性格管理模拟组合，已有研究不能替代最新报价核验。',
-    '使用已提供的模拟持仓和资金，不必重复抓取。仅对入围股票补齐缺失财务数据。结合投资性格决定模拟交易或等待。',
+    '使用已提供的模拟持仓和资金，不必重复抓取。拟买股票须先收到 get_financials，财报截止日不等于披露日。结合投资性格决定模拟交易或等待。',
     '先用已有研究筛出最需要操作的少数标的，优先核实并处理其中证据最充分的。不要逐一重新研究全组合或反复拉取自选列表。后段推理留给报价、下单和修正风控拒绝。',
     '模拟资金独立，不将真实账户现金或持仓当作模拟资金。',
     '每条建议都必须调用 create_advice 写入，包含 code / market / type / action / targetShares / targetPrice / reason（引用工具数据）/ counterEvidence（最强反证）/ invalidation（失效条件和复查动作）/ confidence（0-1）。',
     'reason 用 Markdown：第一句给结论，随后 2-3 条依据，关键数字加粗，总长控制在 120 字以内（列表页只显示两行摘要，全文在悬浮浮窗中查看）。',
-    '无需凑数。没有合适机会写 NO_ACTION，数据不足写 INSUFFICIENT_DATA；说明复评条件，不生成买卖单。',
+    '无需凑数。不交易时首行必须以 NO_ACTION（没有合适机会）或 INSUFFICIENT_DATA（数据不足）开头；说明复评条件，不生成买卖单。',
   ].join('\n'),
   chat: [
     '【任务】回答用户的问题，可以使用全部只读工具与（被授权的）写工具。',

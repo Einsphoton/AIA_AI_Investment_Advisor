@@ -5,8 +5,9 @@ import type { Repo } from '../types/repo.js';
 import { mapLimit } from '../datasources/http.js';
 import { getSeries } from '../datasources/registry.js';
 import { OUTCOME_BENCHMARKS } from './advice-outcomes.js';
-import { checkShareLot } from '../agent/validation.js';
-import { checkRisk, PAPER_FEE as feeRate, paperRisk, RISK_LIMITS, strongestPair } from './portfolio-risk.js';
+import { checkShareLot, lotRuleFor } from '../agent/validation.js';
+import { buyingRoom, checkRisk, PAPER_FEE as feeRate, paperRisk, RISK_LIMITS, strongestPair } from './portfolio-risk.js';
+import { buyBlock } from './research-evidence.js';
 import { round } from '../agent/positions.js';
 
 // Screening horizons only, not statistical proof or an automatic live-trading switch.
@@ -27,6 +28,53 @@ export function readBook(repo: Repo, persona: Persona): PaperBook {
 function available(book: PaperBook, account: PaperAccount): number {
   return account.cash - book.orders.filter(o => o.market === account.market && o.status === 'pending' && o.action === 'buy')
     .reduce((sum, o) => sum + o.limit * o.shares * (1 + feeRate), 0);
+}
+
+/** Summarise this commit only. Proceeds from unfilled sales never fund buys. */
+export function orderReceipt(orders: PaperOrder[], book?: PaperBook): string {
+  const lines = ['## 模拟限价单回执（待撮合）'];
+  for (const market of MARKETS) {
+    const items = orders.filter(o => o.market === market);
+    if (!items.length) continue;
+    const buys = items.filter(o => o.action === 'buy').reduce((total, o) => total + o.limit * o.shares, 0);
+    const currency = MARKET_CURRENCY[market];
+    lines.push(`### ${market} · 本轮买单预占 ${(buys * (1 + feeRate)).toFixed(2)} ${currency}（含模拟费用）`);
+    for (const o of items) {
+      const account = book?.accounts.find(a => a.market === market);
+      const held = account?.positions.find(p => p.code === o.code && p.type === o.type);
+      const equity = account?.history.at(-1)?.equity ?? account?.initial;
+      const action = o.action === 'sell' ? '卖出' : !account ? '买入' : held ? '加仓' : '新建仓';
+      const size = (held ? held.price * held.shares : 0) + o.limit * o.shares;
+      const weight = o.action === 'buy' && equity && equity > 0 ? `；该标的预占后权重 ${(100 * size / equity).toFixed(2)}%（按模拟权益，仓位不计费）` : '';
+      lines.push(`- ${action} ${o.code} × ${o.shares}，限价 ${o.limit} ${currency}${weight}。`);
+      if (o.intrinsicValue && o.valuationBasis) lines.push(`  - 估值假设：${o.intrinsicValue} ${currency}；含费限价安全边际 ${((1 - o.limit * (1 + feeRate) / o.intrinsicValue) * 100).toFixed(2)}%。${o.valuationBasis}`);
+      lines.push(`  - 模型理由：${o.reason}`);
+      if (o.counterEvidence) lines.push(`  - 反证：${o.counterEvidence}`);
+      if (o.invalidation) lines.push(`  - 复查：${o.invalidation}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+/** A quote-time upper bound, not a recommended size. No draft or order is created.
+ * Other quotes from the same read batch share the same cash, not additive limits. */
+export function quoteCapacity(book: PaperBook, market: Market, type: PaperOrder['type'], code: string, price: number,
+  day = marketDay(market)) {
+  const account = book.accounts.find(a => a.market === market);
+  if (!account || !Number.isFinite(price) || price <= 0) return;
+  if (market === 'CN' && code === OUTCOME_BENCHMARKS.CN.code) return { buyMax: 0, sellMax: 0, block: '不可交易指数' };
+  if (book.orders.some(o => o.market === market && o.code === code && o.status === 'pending')) {
+    return { buyMax: 0, sellMax: 0, block: '已有挂单' };
+  }
+  const sellMax = account.positions.find(p => p.type === type && p.code === code)?.shares ?? 0;
+  const { max, block } = buyingRoom(book, account, code, day);
+  const cash = available(book, account);
+  const room = Math.min(max + 1e-8, cash / (1 + feeRate));
+  const lot = lotRuleFor(market, type, code) ?? { size: 1, step: 1 };
+  const shares = Math.floor(room / price / lot.step) * lot.step;
+  const buyMax = Number.isSafeInteger(shares) && shares >= lot.size ? shares : 0;
+  return { buyMax, sellMax, block: block ?? (buyMax ? null : '现金或仓位不足最小申报量'),
+    ...(market === 'HK' ? { note: '未核港股每手股数' } : {}) };
 }
 
 export function report(book: PaperBook, warnings: string[] = [], now = new Date()): PaperReport {
@@ -71,7 +119,8 @@ export function paperDashboard(repo: Repo): PaperReport {
 function dashboardReport(repo: Repo, book: PaperBook, warnings: string[] = []): PaperReport {
   const view = report(book, warnings);
   view.reviewableIds = view.reviewableIds.filter(id => !repo.listAdvice({ batchId: `review:${id}` }).length
-    && !awaitingReview(repo, view.orders.find(o => o.id === id)!));
+    && !awaitingReview(repo, view.orders.find(o => o.id === id)!)
+    && !buyBlock(repo, book.persona, view.orders.find(o => o.id === id)!));
   return view;
 }
 
@@ -96,16 +145,17 @@ export function reserve(book: PaperBook, order: PaperOrder): string | null {
 }
 
 /** Re-read inside the transaction: a concurrent refresh or approval can change available cash. */
-export function commitOrders(repo: Repo, persona: Persona, orders: PaperOrder[]): void {
-  if (!orders.length) return;
-  repo.transaction(() => {
+export function commitOrders(repo: Repo, persona: Persona, orders: PaperOrder[]): string {
+  if (!orders.length) return '';
+  return repo.transaction(() => {
     if (repo.getSettings().persona !== persona) throw new Error('投资性格已变更，模拟计划未提交，请重新分析');
     const book = readBook(repo, persona);
     for (const order of orders) {
-      const error = reserve(book, order);
+      const error = reserve(book, order) ?? buyBlock(repo, persona, order);
       if (error) throw new Error(error);
     }
     repo.setKv(key(persona), JSON.stringify(book));
+    return orderReceipt(orders, book);
   });
 }
 
@@ -212,7 +262,7 @@ export async function refreshPaper(repo: Repo, persona: Persona): Promise<PaperR
 export function reviewCandidate(repo: Repo, id: string, now = new Date(), approvalId?: string): PaperOrder | null {
   const book = readBook(repo, repo.getSettings().persona);
   const order = book.orders.find(o => o.id === id);
-  if (!order || !report(book, [], now).reviewableIds.includes(id)) return null;
+  if (!order || buyBlock(repo, book.persona, order, now.getTime()) || !report(book, [], now).reviewableIds.includes(id)) return null;
   if (repo.listAdvice({ batchId: `review:${id}` }).length || awaitingReview(repo, order, approvalId)) return null;
   return order;
 }

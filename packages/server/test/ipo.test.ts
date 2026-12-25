@@ -645,7 +645,7 @@ test('save_ipo_analysis：胜率与预期收益必填，advice 正文也要能�
       name: '胜率测试',
       issuePrice: 8,
       lotSize: 500,
-      subscribeEnd: '2000-01-01',
+      subscribeEnd: '2998-01-01',
       listingDate: '2999-01-01',
     });
     const ctx = toolCtx(repo, 'ipo-analysis');
@@ -811,13 +811,14 @@ test('save_ipo_analysis：结论必须自洽 —— 高胜率不能判放弃，�
 test('刷新新股信息不得清空 AI 结论：胜率/预期收益只由 save_ipo_analysis 写', async () => {
   const { repo, dir } = tempRepo();
   try {
+    repo.saveSettings({ budget: { CN: 10000 } });
     const offer = upsertManualIpoOffer(repo, {
       market: 'CN',
       code: '001381',
       name: '合并测试',
       issuePrice: 16.98,
       lotSize: 500,
-      subscribeEnd: '2000-01-01',
+      subscribeEnd: '2998-01-01',
       listingDate: '2999-01-01',
     });
     const res = await executeTool(
@@ -860,17 +861,16 @@ test('备份往返：打新标的中签入账后，导出→导入必须还原�
   const { repo: source, dir: dirA } = tempRepo();
   const { repo: target, dir: dirB } = tempRepo();
   try {
+    source.saveSettings({ budget: { US: 20000 } });
     const offer = upsertManualIpoOffer(source, {
       market: 'US',
       code: 'CTY',
       name: 'City Therapeutics, Inc.',
       issuePrice: 18,
       lotSize: 1,
-      subscribeEnd: '2000-01-01',
+      subscribeEnd: '2998-01-01',
       listingDate: '2999-01-01',
     });
-    subscribeIpo(source, offer.id, { shares: 1000, appliedAt: '2026-10-16' });
-    recordIpoAllotment(source, offer.id, { shares: 1000, tradeDate: '2026-10-20' });
     // 备份里也要带上 AI 结论（含胜率/预期收益），否则恢复后建议页会显示「待分析」。
     const saved = await executeTool(
       'save_ipo_analysis',
@@ -888,6 +888,8 @@ test('备份往返：打新标的中签入账后，导出→导入必须还原�
     );
     assert.equal(saved.ok, true, saved.content);
 
+    subscribeIpo(source, offer.id, { shares: 1000, appliedAt: '2026-10-16' });
+    recordIpoAllotment(source, offer.id, { shares: 1000, tradeDate: '2026-10-20' });
     const payload = buildBackupPayload(source);
     assert.equal(payload.ipoOffers?.length, 1, '备份必须包含打新标的');
     assert.equal(payload.ipoSubscriptions?.length, 1, '备份必须包含申购/中签登记');
@@ -935,4 +937,76 @@ test('备份往返：打新标的中签入账后，导出→导入必须还原�
     fs.rmSync(dirA, { recursive: true, force: true });
     fs.rmSync(dirB, { recursive: true, force: true });
   }
+});
+test('IPO 建议按市场日期和实时预算复核：跨批、重复分析、申购登记与撤回均不重复计算', async () => {
+  const { repo, dir } = tempRepo();
+  try {
+    repo.saveSettings({ budget: { HK: 4555 }, enforceBudget: true });
+    const create = (code: string, end: string, price: number) => upsertManualIpoOffer(repo, {
+      code, name: code, market: 'HK', lotSize: 100, issuePrice: price, subscribeEnd: end,
+    });
+    const expired = create('06155', '2000-01-01', 38.88);
+    const first = create('06156', '2999-01-01', 38.88);
+    const second = create('03257', '2999-01-01', 36.83);
+    const save = (id: string, batchId: string, shares = 100) => executeTool('save_ipo_analysis', JSON.stringify({
+      id, verdict: shares ? 'subscribe' : 'neutral', verdictReason: '核对价格区间和剩余预算后评估', suggestedShares: shares,
+      winProbability: 0.6, expectedReturn: 12, advice: '按发行价与每手股数估计胜率 60%，预期收益 12%，若定价变化或市场余额不足需重新核对风险。',
+    }), { ...toolCtx(repo, 'ipo-analysis'), batchId });
+    assert.match((await save(expired.id, 'old')).content, /申购期/);
+    assert.equal(repo.getIpoOffer(expired.id)?.verdict, null);
+    assert.equal((await save(first.id, '1')).ok, true);
+    assert.equal((await save(first.id, '2')).ok, true);
+    assert.match((await save(second.id, '2')).content, /预算/);
+    assert.equal(repo.getIpoOffer(second.id)?.suggestedShares, 0);
+    assert.equal((await save(first.id, '3', 0)).ok, true);
+    assert.equal((await save(second.id, '3')).ok, true);
+    subscribeIpo(repo, second.id, { shares: 100 });
+    assert.equal((await save(second.id, '4', 0)).ok, true);
+    assert.match((await save(first.id, '4')).content, /预算/);
+    repo.saveSettings({ enforceBudget: false });
+    assert.equal((await save(first.id, '5')).ok, true);
+    assert.match((await save(expired.id, '5')).content, /申购期/);
+  } finally { repo.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('IPO 以市场日历判定，未知和非法日期不放行；过期建议只保留历史，备份不篡改', async () => {
+  const { ipoWindow } = await import('../src/services/ipo-window.js');
+  const now = new Date('2026-12-24T17:00:00Z');
+  const row = { market: 'HK' as const, subscribeStart: null, subscribeEnd: '2026-12-24', listingDate: null };
+  assert.equal(ipoWindow(row, now), 'closed');
+  assert.equal(ipoWindow({ ...row, market: 'US' }, now), 'open');
+  assert.equal(ipoWindow({ ...row, subscribeEnd: null }, now), 'unknown');
+  assert.equal(ipoWindow({ ...row, subscribeEnd: '2027-02-30' }, now), 'unknown');
+  const { repo, dir } = tempRepo();
+  try {
+    const offer = upsertManualIpoOffer(repo, { market: 'HK', code: '06155', name: '测试', subscribeEnd: '2000-01-01' });
+    repo.updateIpoOffer(offer.id, { verdict: 'subscribe', advice: '原建议', suggestedShares: 100 });
+    assert.equal(ipoOfferDetail(repo, offer.id).suggestedShares, 0);
+    assert.equal(listIpoPayload(repo).items[0].verdict, null);
+    assert.equal(buildBackupPayload(repo).ipoOffers?.[0].suggestedShares, 100);
+  } finally { repo.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('IPO 待审批先预占；审批时按当前预算重验，不能在入队或审批时透支', async () => {
+  const { installToolInterceptor, runWithApprovalBypass } = await import('../src/agent/policy.js');
+  const { setToolInterceptor } = await import('../src/agent/tools.js');
+  const { repo, dir } = tempRepo();
+  try {
+    const ctx = toolCtx(repo, 'ipo-analysis');
+    repo.saveSettings({ budget: { HK: 4500 }, toolPolicy: { requireWriteApproval: true } });
+    installToolInterceptor({ getRepo: () => repo, logger: ctx.logger });
+    const save = (code: string) => {
+      upsertManualIpoOffer(repo, { code, name: code, market: 'HK', issuePrice: 38, lotSize: 100, subscribeEnd: '2999-01-01' });
+      return executeTool('save_ipo_analysis', JSON.stringify({ code, market: 'HK', verdict: 'subscribe', suggestedShares: 100,
+        verdictReason: '估值支持且可用预算足够申购一手', winProbability: 0.6, expectedReturn: 10,
+        advice: '按发行价与每手股数估计胜率 60%，预期收益 10%，若定价变化或市场余额不足需重新核对风险。' }), ctx);
+    };
+    assert.match((await save('00001')).content, /pending_approval/);
+    assert.match((await save('00002')).content, /budget_exceeded/);
+    const drafts = repo.listPendingWrites('pending');
+    assert.equal(drafts.length, 1);
+    repo.saveSettings({ budget: { HK: 1000 } });
+    const result = await runWithApprovalBypass(() => executeTool('save_ipo_analysis', drafts[0].args, ctx));
+    assert.match(result.content, /budget_exceeded/);
+  } finally { setToolInterceptor(null); repo.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

@@ -2017,13 +2017,14 @@ class SqliteRepo implements Repo {
     input: Omit<RunRow, 'finishedAt' | 'summary' | 'error' | 'turns' | 'promptTokens' | 'completionTokens'> &
       Partial<RunRow>,
     cacheSessionId?: string,
+    pipelineId?: string,
   ): RunRow {
     const startedAt = input.startedAt ?? nowIso();
     this.run(
       `INSERT INTO agent_runs (
          id, kind, status, target, title, summary, error, turns, prompt_tokens, completion_tokens,
-         started_at, finished_at, cache_session_id
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         started_at, finished_at, cache_session_id, pipeline_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       input.id,
       input.kind,
       input.status,
@@ -2037,6 +2038,7 @@ class SqliteRepo implements Repo {
       startedAt,
       input.finishedAt ?? null,
       cacheSessionId ?? null,
+      pipelineId ?? null,
     );
     const created = this.getRun(input.id);
     if (!created) throw new Error(`createRun: row ${input.id} disappeared after insert`);
@@ -2762,6 +2764,12 @@ class SqliteRepo implements Repo {
   getPendingWrite(id: string): PendingWriteRow | undefined {
     const row = this.get('SELECT * FROM pending_writes WHERE id = ?', id);
     return row ? rowToPendingWrite(row) : undefined;
+  }
+
+  /** Budget accounting must not use the paginated approval list. */
+  pendingIpoArgs(): string[] {
+    return this.all("SELECT args FROM pending_writes WHERE status='pending' AND tool='save_ipo_analysis'")
+      .map(row => String(row.args));
   }
 
   listPendingWrites(status?: PendingWriteStatus, limit = 100): PendingWriteRow[] {

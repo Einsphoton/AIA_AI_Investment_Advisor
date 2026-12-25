@@ -413,6 +413,7 @@ export function compactContext(messages: LlmMessage[], options: CompactOptions):
       const web = (message: LlmMessage) => Number(message.content?.includes(WEB_FENCE[0]));
       candidates.sort((a, b) => web(b) - web(a));
     }
+    const excerpts = new Map<LlmMessage, { content: string; saved: number }>();
     let tokens = beforeTokens;
     for (const message of candidates) {
       if (tokens <= budget) break;
@@ -420,6 +421,7 @@ export function compactContext(messages: LlmMessage[], options: CompactOptions):
       const excerpt = shrinkToolResult(content, message.name);
       const saved = estimateTokens(content) - estimateTokens(excerpt);
       if (saved <= 0) continue;
+      excerpts.set(message, { content, saved });
       message.content = excerpt;
       tokens -= saved;
       shrunkenToolResults += 1;
@@ -449,6 +451,22 @@ export function compactContext(messages: LlmMessage[], options: CompactOptions):
           if (index === firstOmission) return [notice];
           return index === oldNotice || dropped.has(index) ? [] : [message];
         });
+      }
+    }
+
+    // A whole group can free much more than required. Undo unnecessary edits
+    // to surviving tool replies in prefix order. Identity (not a provider's
+    // potentially reused call ID) prevents mixing up evidence across turns.
+    if (options.fitRecentTools && droppedTurns && excerpts.size) {
+      let free = budget - countMessagesTokens(work, tools);
+      shrunkenToolResults = 0;
+      for (const message of work) {
+        const original = excerpts.get(message);
+        if (!original) continue;
+        if (original.saved <= free) {
+          message.content = original.content;
+          free -= original.saved;
+        } else shrunkenToolResults++;
       }
     }
   }

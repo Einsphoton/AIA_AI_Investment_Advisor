@@ -53,8 +53,10 @@ import type { EventSink, LoggerLike, ToolDescriptor } from '../types/agent.js';
 import type { Repo } from '../types/repo.js';
 import type { IpoOfferRow } from '../types/models.js';
 import type { LlmToolSchema } from './llm.js';
-import { marketDay, reserve } from '../services/paper.js';
-import { budgetLine, computeBudgetStatus, stockReservations } from './budget.js';
+import { buyBlock, conclusion, financialCutoff, liveEvidence, mark, symbolKey, upside, validQuote } from '../services/research-evidence.js';
+import { marketDay, quoteCapacity, reserve } from '../services/paper.js';
+import { ipoWindow } from '../services/ipo-window.js';
+import { budgetLine, computeBudgetStatus, ipoCapacity, stockReservations } from './budget.js';
 import { compactHolding, transactionsByAsset, computePosition, hasOpenPosition, round, sparkFrom } from './positions.js';
 import { recordToolEvidence, readToolEvidence } from './evidence.js';
 import {
@@ -101,6 +103,8 @@ export interface ToolContext {
   /** Server-selected draft; never controlled by function arguments. */
   paper?: PaperBook;
   quotes?: Map<string, Quote>;
+  financialDates?: Map<string, string>;
+  researchQuotes?: ReadonlyMap<string, Quote>;
 }
 
 export interface ToolEntityEvent {
@@ -274,6 +278,8 @@ const getQuote: RegisteredTool = {
     const code = str(args, 'code');
     const market = marketArg(args);
     const type = typeArg(args);
+    // A failed recheck must invalidate an earlier successful quote.
+    ctx.quotes?.delete(`${market}:${type}:${code.toUpperCase()}`);
     const attemptWarnings: string[] = [];
     const result = await ds.getQuote({ code, market, type, onWarnings: (list) => attemptWarnings.push(...list) });
     if (!result) {
@@ -285,8 +291,18 @@ const getQuote: RegisteredTool = {
       );
     }
     ctx.quotes?.set(`${market}:${type}:${code.toUpperCase()}`, result.value);
+    let paperCapacity = ctx.kind === 'advice' && ctx.paper && type !== 'fund' && validQuote({ market, type, code }, result.value)
+      ? quoteCapacity(ctx.paper, market, type, code.toUpperCase(), result.value.price) : undefined;
+    let research;
+    if (paperCapacity && ctx.paper) {
+      const { asset, watch, block } = liveEvidence(ctx.repo, { market, type, code }, result.value.price, ctx.paper.persona);
+      if (block) paperCapacity = { ...paperCapacity, buyMax: 0, block };
+      research = [asset, watch].flatMap(r => r ? [{ 来源: 'status' in r ? '自选' : '持仓', 研究时间: r.aiSummaryAt,
+        结论: conclusion(r), 目标价: r.targetPrice, 目标空间百分比: upside(r.targetPrice, result.value.price) }] : []);
+    }
     return ok(`${result.value.name} ${result.value.price} ${result.value.currency}（${result.value.changePct}%）`, {
       quote: result.value,
+      paperCapacity, research,
       sources: result.sources,
       warnings: result.warnings,
     });
@@ -431,7 +447,7 @@ const getFinancialsTool: RegisteredTool = {
       required: ['code', 'market'],
     },
   },
-  async handler(args) {
+  async handler(args, ctx) {
     const code = str(args, 'code');
     const market = marketArg(args);
     const type = typeArg(args);
@@ -443,6 +459,8 @@ const getFinancialsTool: RegisteredTool = {
         'ETF/基金没有公司财报（三表），请改用 get_fund_info / get_quote / get_series 等工具。',
       );
     }
+    const key = symbolKey({ market, type, code });
+    ctx.financialDates?.delete(key);
     const result = await ds.getFinancials({ code, market, type, periods });
     if (!result) {
       return fail(
@@ -461,14 +479,21 @@ const getFinancialsTool: RegisteredTool = {
     }
     const count = available[0]?.periods.length ?? 0;
     const scope = used < periods ? `（按响应长度上限自动降为 ${used} 期）` : '';
-    return ok(
+    const cutoff = financialCutoff({ market, code, type }, result.value);
+    const response = ok(
       `${result.value.name} 财报 ${available.map((statement) => statement.label).join('/')} 共 ${count} 期${scope}`,
       {
         financials: compact,
+        ...(ctx.paper ? { 模拟买入财报期: cutoff ?? null } : {}),
         sources: result.sources,
         warnings: result.warnings,
       },
     );
+    if (cutoff && ctx.financialDates) {
+      // A truncated JSON reply is not evidence the model could have checked.
+      try { if (JSON.parse(response.content).模拟买入财报期 === cutoff) ctx.financialDates.set(key, cutoff); } catch { /* unusable */ }
+    }
+    return response;
   },
 };
 
@@ -649,6 +674,11 @@ function listPage<T extends object>(rows: T[], args: Record<string, unknown>) {
   return { page, nextOffset: offset + page.length < rows.length ? offset + page.length : null };
 }
 
+function researchMark(ctx: ToolContext, asset: Parameters<typeof compactHolding>[0]) {
+  const key = symbolKey(asset);
+  return mark(mark(asset, ctx.researchQuotes?.get(key)), ctx.quotes?.get(key));
+}
+
 const listAssets: RegisteredTool = {
   descriptor: {
     name: 'list_assets',
@@ -658,7 +688,7 @@ const listAssets: RegisteredTool = {
   async handler(args, ctx) {
     const assets = ctx.repo.listAssets();
     const byAsset = transactionsByAsset(ctx.repo.listTransactions());
-    const holdings = assets.map((asset) => compactHolding(asset, byAsset.get(asset.id) ?? []));
+    const holdings = assets.map((asset) => compactHolding(researchMark(ctx, asset), byAsset.get(asset.id) ?? []));
     const open = holdings.filter((h) => !h.closed);
     const { page, nextOffset } = listPage(holdings, args);
     return ok(`持仓 ${holdings.length} 项（未平仓 ${open.length} 项）`, {
@@ -672,10 +702,11 @@ const listAssets: RegisteredTool = {
 const getAsset: RegisteredTool = {
   descriptor: {
     name: 'get_asset',
-    description: '按 id 或「代码+市场」读取单个持仓的明细（含全部交易记录与持仓计算）。',
+    description: '按 id 或代码+市场+品种查持仓（全流水计算）。研究默认不带流水；需要时传 offset=0，按交易日从旧到新分页。',
     parameters: {
       type: 'object',
       properties: {
+        ...pageFields,
         id: { type: 'string', description: '资产 id（与 code/market 二选一）' },
         code: { type: 'string' },
         market: { type: 'string', enum: ['CN', 'HK', 'US'] },
@@ -691,10 +722,34 @@ const getAsset: RegisteredTool = {
     if (!asset && code) asset = ctx.repo.findAsset(code, marketArg(args), typeArg(args));
     if (!asset) return fail('未找到该持仓', 'not_found', '请先用 list_assets 确认 id / 代码。');
     const transactions = ctx.repo.listTransactions(asset.id);
-    return ok(`${asset.name} 持仓明细（${transactions.length} 笔交易）`, {
-      asset: compactHolding(asset, transactions),
-      transactions,
-    });
+    const projected = researchMark(ctx, asset);
+    const holding = { ...compactHolding(projected, transactions), priceAt: projected.priceAt, aiSummaryAt: projected.aiSummaryAt };
+    const summary = `${asset.name} 持仓明细（${transactions.length} 笔交易）`;
+    const includeLedger = ctx.kind === 'chat' || ctx.kind === 'custom' || args.offset != null || args.limit != null;
+    // Never let a long prior report cut the JSON off before the numbers or the page cursor.
+    if (JSON.stringify(holding).length > MAX_RESULT_CHARS - (includeLedger ? 1200 : 300)) {
+      for (const key of ['aiSummary', 'note'] as const) {
+        if (JSON.stringify(holding[key]).length > 2000) {
+          holding[key] = holding[key].slice(0, 320).replace(/[\uD800-\uDBFF]$/, '') + '…（已精简）';
+        }
+      }
+    }
+    if (!includeLedger) return ok(summary, { asset: holding, 流水: '未附；如需核实传 offset=0' });
+    const offset = Math.max(0, Math.floor(num(args, 'offset')));
+    const limit = Math.max(1, Math.floor(num(args, 'limit', transactions.length)));
+    const page = [];
+    let remaining = MAX_RESULT_CHARS - JSON.stringify(holding).length - 150;
+    for (const tx of transactions.slice(offset, offset + limit)) {
+      let row = tx;
+      if (JSON.stringify(row).length + 1 > remaining) {
+        if (page.length) break;
+        row = { ...tx, note: '（该笔备注过长，未附）' };
+      }
+      remaining -= JSON.stringify(row).length + 1;
+      page.push(row);
+    }
+    const next = offset + page.length;
+    return ok(summary, { asset: holding, transactions: page, nextOffset: next < transactions.length ? next : null });
   },
 };
 
@@ -729,7 +784,7 @@ const listWatchlist: RegisteredTool = {
       (!market || row.market === market) &&
       (!type || row.type === type) &&
       (!code || ds.normalizeCode(row.market, row.code) === ds.normalizeCode(row.market, code)),
-    ).map((row) => ({
+    ).map(row => mark(mark(row, ctx.researchQuotes?.get(symbolKey(row))), ctx.quotes?.get(symbolKey(row)))).map((row) => ({
       id: row.id,
       name: row.name,
       code: row.code,
@@ -832,6 +887,7 @@ const upsertWatchItem: RegisteredTool = {
     parameters: {
       type: 'object',
       properties: {
+        continueReview: { type: 'boolean', description: '标的流水线尚有下一批工作时设 true，否则整轮写回成功即收尾' },
         code: { type: 'string' },
         market: { type: 'string', enum: ['CN', 'HK', 'US'] },
         type: { type: 'string', enum: ['stock', 'etf', 'fund'] },
@@ -868,20 +924,25 @@ const upsertWatchItem: RegisteredTool = {
       return fail('分析字段超出取值范围', 'bad_request', `请修正后重试：${rangeProblems.join('；')}。`);
     }
 
+    const symbol = { code, market, type };
+    const checked = ctx.quotes?.get(symbolKey(symbol));
     const [resolved, quote, seriesResult] = await Promise.all([
-      ds.resolveInstrument({ code, market, type }),
-      ds.getQuote({ code, market, type }),
+      ds.resolveInstrument(symbol),
+      validQuote(symbol, checked) ? { value: checked, sources: [checked.source], warnings: [] } : ds.getQuote(symbol),
       ds.getSeries({ code, market, type, range: '6m', interval: 'day' }),
     ]);
     const name = str(args, 'name') || resolved?.value.name || code;
-    const price = quote?.value.price ?? 0;
+    const existing = ctx.repo.findWatchItem(code, market, type);
+    const baseline = existing ?? { code, market, type };
+    const q = validQuote(baseline, quote?.value) ? quote.value : undefined;
+    const price = q?.price ?? existing?.price ?? 0;
+    const priceAt = q?.updatedAt ?? existing?.priceAt ?? null;
     const now = new Date().toISOString();
 
     // 机械落地校验 ②：目标价与预期收益的方向不能自相矛盾。盘后/取数失败时回落到标的
     // 记录里的最近价（流水线在分析前刚刷新过），避免因为一次取数失败就放弃校验。
-    const storedPrice = ctx.repo.findWatchItem(code, market, type)?.price ?? 0;
     const targetProblem = checkTargetConsistency({
-      price: price > 0 ? price : storedPrice,
+      price,
       targetPrice,
       expectedReturn,
     });
@@ -900,13 +961,12 @@ const upsertWatchItem: RegisteredTool = {
       ...(aiSummary ? { aiSummary } : {}),
       ...(note ? { note } : {}),
       price,
-      priceAt: price > 0 ? now : null,
-      prevClose: quote?.value.prevClose ?? 0,
-      dayChangePct: quote?.value.changePct ?? 0,
+      priceAt,
+      prevClose: q?.prevClose ?? existing?.prevClose ?? 0,
+      dayChangePct: q?.changePct ?? existing?.dayChangePct ?? 0,
       spark: seriesResult ? sparkFrom(seriesResult.value.points) : [],
     };
 
-    const existing = ctx.repo.findWatchItem(code, market, type);
     if (existing) {
       // P3：能写出新的分析结论，说明模型重新认可它 —— 自动复活（清空退役状态与次数）。
       const revived = existing.status === 'retired';
@@ -946,9 +1006,9 @@ const upsertWatchItem: RegisteredTool = {
       source: 'ai',
       expectedReturnHorizon: patch.expectedReturnHorizon ?? '',
       initialPrice: price,
-      initialPriceAt: price > 0 ? now : null,
+      initialPriceAt: priceAt,
       price,
-      priceAt: price > 0 ? now : null,
+      priceAt,
       prevClose: patch.prevClose,
       dayChangePct: patch.dayChangePct,
       spark: patch.spark,
@@ -966,6 +1026,7 @@ const upsertWatchItem: RegisteredTool = {
     });
     return ok(`已新建标的 ${name}（优质评估 ${qualityScore ?? 0}）`, {
       id: created.id,
+      created: true,
       code,
       market,
       type,
@@ -995,6 +1056,7 @@ const retireWatchItem: RegisteredTool = {
     parameters: {
       type: 'object',
       properties: {
+        continueReview: { type: 'boolean', description: '标的流水线尚有下一批工作时设 true，否则整轮写回成功即收尾' },
         code: { type: 'string' },
         market: { type: 'string', enum: ['CN', 'HK', 'US'] },
         type: { type: 'string', enum: ['stock', 'etf', 'fund'] },
@@ -1115,7 +1177,7 @@ const createAdvice: RegisteredTool = {
     kinds: ['advice', 'chat', 'scheduled', 'custom'],
     description:
       '生成一条股票或 ETF 模拟限价单，不能直接成交或写入真实持仓。模拟余额需覆盖成本。' +
-      '务必先调用 get_quote 核实相同市场、品种、代码的近期报价。已知来源时带上 assetId / watchItemId，复核时由系统重新匹配。' +
+      '务必先调用 get_quote 核实相同市场、品种、代码的近期报价，股票买入还须收到 get_financials。已知来源时带上 assetId / watchItemId，复核时由系统重新匹配。' +
       '【交易单位】A 股/场内基金买入必须是 100 股（份）的整数倍，科创板最小 200 股；卖出可按持仓清零股；港股按手、美股 1 股起。' +
       '不符合交易单位的份额会被直接拒绝，请一次报对。',
     parameters: {
@@ -1136,7 +1198,9 @@ const createAdvice: RegisteredTool = {
             '模拟限价。买入金额及单边模拟成本合计不得超过该市场模拟可用现金。',
         },
         reason: { type: 'string', description: '理由，必须引用工具返回的具体数据' },
-        counterEvidence: { type: 'string', description: '最强反方证据或不确定性；不得杜撰数据。缺失则不得进入人工复核。' },
+        intrinsicValue: { type: 'number', description: '价值型买入必填：保守估算每股内在价值，不得直接套目标价' },
+        valuationBasis: { type: 'string', description: '价值型买入必填：估值方法、财报期与关键假设，说明下行情形' },
+        counterEvidence: { type: 'string', description: '买入必填：最强反方证据或不确定性；不得杜撰数据。' },
         invalidation: { type: 'string', description: '使结论失效的可观察条件与复查动作。缺失则不得进入人工复核。' },
         confidence: { type: 'number', description: '0-1 置信度' },
         assetName: { type: 'string' },
@@ -1167,17 +1231,19 @@ const createAdvice: RegisteredTool = {
         return fail('请明确市场及品种', 'bad_request', 'market 必须为 CN/HK/US，type 必须为 stock/etf。');
       }
       const quote = ctx.quotes?.get(`${market}:${type}:${code.toUpperCase()}`);
-      const age = Date.now() - Date.parse(quote?.updatedAt ?? '');
-      if (!quote || quote.market !== market || quote.code.toUpperCase() !== code.toUpperCase() || !(quote.price > 0) || !Number.isFinite(quote.price)
-          || !Number.isFinite(age) || age < -300000 || age > 4 * 86400000) {
+      if (!validQuote({ market, type, code }, quote)) {
         return fail('缺少有效报价', 'quote_required', '请先用 get_quote 核实相同市场、品种和代码，报价时间超过 4 天或缺失时仅观察');
       }
       const order: PaperOrder = { id: randomUUID(), runId: ctx.runId, code: code.toUpperCase(), market, type,
         name: quote.name || assetName, action, shares: targetShares, limit: targetPrice, reason: reason.slice(0, 1200),
         counterEvidence: typeof args.counterEvidence === 'string' ? args.counterEvidence.trim().slice(0, 240) : '',
         invalidation: typeof args.invalidation === 'string' ? args.invalidation.trim().slice(0, 240) : '',
+        ...(action === 'buy' && type === 'stock' ? { financialDate: ctx.financialDates?.get(symbolKey({ market, type, code })) } : {}),
+        ...(action === 'buy' && ctx.paper.persona === 'value' ? { intrinsicValue: optNum(args, 'intrinsicValue'), valuationBasis: str(args, 'valuationBasis').slice(0, 400) } : {}),
         quote: { price: quote.price, source: quote.source, asOf: quote.updatedAt },
         submitted: marketDay(market), status: 'pending' };
+      const problem = buyBlock(ctx.repo, ctx.paper.persona, order);
+      if (problem) return fail(problem, 'research_block', `${problem}；不得新增敞口，须先复核研究或等待。`);
       const rejection = reserve(ctx.paper, order);
       if (rejection) return fail(rejection, 'paper_risk', rejection);
       return ok(`模拟限价单已暂存：${action} ${code} × ${targetShares}`, { order, note: '本轮成功后提交模拟账户，未成交、不涉及真实交易' });
@@ -2220,6 +2286,29 @@ const getIpoProspectus: RegisteredTool = {
   },
 };
 
+function ipoOrderGuard(repo: Repo, current: IpoOfferRow | undefined, suggestedShares: number) {
+  if (!current || ipoWindow(current) !== 'open' || repo.getIpoSubscription(current.uid)) {
+    return fail('不在申购期或已登记', 'ipo_window', '未到申购期、已截止、日期不明或已登记，不能建议申购。请改判 neutral，股数为 0。');
+  }
+  const price = current.issuePrice || current.priceHigh;
+  if (!(suggestedShares > 0) || !Number.isSafeInteger(suggestedShares) || !(price > 0) || current.currency !== MARKET_CURRENCY[current.market] || (current.market !== 'US' && !(current.lotSize > 0))) {
+    return fail('申购单位或定价不明', 'bad_request', '需整数股、可核实的申购单位与发行价或价格上限，否则请改判 neutral。');
+  }
+  const capacity = ipoCapacity(repo, current.market, current.uid);
+  const amount = price * suggestedShares;
+  if (!capacity || (capacity.enforced && !(amount <= capacity.available + 1e-8))) {
+    return fail('申购超预算', 'budget_exceeded', `同市场扣除其他预占后可用预算 ${capacity?.available ?? '未知'} ${current.currency}，本笔需 ${amount}。请减少整手数量或改判 neutral、股数 0。`, capacity);
+  }
+}
+
+/** Resolve the canonical id before queueing. Approval rechecks inside the write transaction. */
+export function preflightIpo(repo: Repo, args: Record<string, unknown>) {
+  const offer = findIpoOffer(repo, args);
+  if (!offer) return ipoNotFound(args);
+  args.id = offer.id;
+  if (str(args, 'verdict').toLowerCase() === 'subscribe') return ipoOrderGuard(repo, offer, optNum(args, 'suggestedShares') ?? 0);
+}
+
 const saveIpoAnalysis: RegisteredTool = {
   requiresWrite: 'ipo',
   descriptor: {
@@ -2384,36 +2473,43 @@ const saveIpoAnalysis: RegisteredTool = {
         { maxShares: row.maxShares },
       );
     }
-    const groundWarning = groundingWarning(`${advice}\n${str(args, 'note')}`, readToolEvidence(ctx.runId));
-    const updated = ctx.repo.updateIpoOffer(row.id, {
-      advice,
-      verdict: verdict as IpoAdviceVerdict,
-      verdictReason,
-      suggestedShares,
-      winProbability,
-      expectedReturn,
-      confidence: confidence ?? 0,
-      qualityScore: qualityScore ?? 0,
-      adviceAt: new Date().toISOString(),
-      adviceRunId: ctx.runId,
-      ...(str(args, 'note') ? { note: str(args, 'note') } : {}),
-    });
-    return ok(
-      `已写回 ${row.name} 打新结论（${verdict}，胜率 ${Math.round(winProbability * 100)}%，预期收益 ${expectedReturn > 0 ? '+' : ''}${expectedReturn}%）：${verdictReason}`,
-      {
-        id: row.id,
-        code: row.code,
-        verdict,
+    return ctx.repo.transaction(() => {
+      if (verdict === 'subscribe') {
+        const issue = ipoOrderGuard(ctx.repo, ctx.repo.getIpoOffer(row.id), suggestedShares);
+        if (issue) return issue;
+      }
+      const groundWarning = groundingWarning(`${advice}\n${str(args, 'note')}`, readToolEvidence(ctx.runId));
+      const updated = ctx.repo.updateIpoOffer(row.id, {
+        advice,
+        verdict: verdict as IpoAdviceVerdict,
         verdictReason,
         suggestedShares,
         winProbability,
         expectedReturn,
-        adviceAt: updated?.adviceAt ?? new Date().toISOString(),
-        ...(winNote ? { unitNote: winNote } : {}),
-        ...(groundWarning ? { groundingWarning: groundWarning } : {}),
-      },
-      { entity: { action: 'updated', entity: 'ipo', id: row.id, label: `${row.name}(${row.code})` } },
-    );
+        confidence: confidence ?? 0,
+        qualityScore: qualityScore ?? 0,
+        adviceAt: new Date().toISOString(),
+        adviceRunId: ctx.runId,
+        ...(str(args, 'note') ? { note: str(args, 'note') } : {}),
+      });
+      if (!updated) return ipoNotFound(args);
+      return ok(
+        `已写回 ${row.name} 打新结论（${verdict}，胜率 ${Math.round(winProbability * 100)}%，预期收益 ${expectedReturn > 0 ? '+' : ''}${expectedReturn}%）：${verdictReason}`,
+        {
+          id: row.id,
+          code: row.code,
+          verdict,
+          verdictReason,
+          suggestedShares,
+          winProbability,
+          expectedReturn,
+          adviceAt: updated?.adviceAt ?? new Date().toISOString(),
+          ...(winNote ? { unitNote: winNote } : {}),
+          ...(groundWarning ? { groundingWarning: groundWarning } : {}),
+        },
+        { entity: { action: 'updated', entity: 'ipo', id: row.id, label: `${row.name}(${row.code})` } },
+      );
+    });
   },
 };
 
@@ -3475,6 +3571,9 @@ export async function executeTool(name: string, argsJson: string, ctx: ToolConte
 
   const risk: ToolRisk = builtin ? riskOfBuiltin(builtin) : (external as ExternalTool).risk;
 
+  if (ctx.kind === 'watchlist-analysis' && (name === 'upsert_watch_item' || name === 'retire_watch_item') && typeof args.code === 'string') {
+    args.code = ds.normalizeCode(marketArg(args), args.code);
+  }
   // Use one key for market aliases (e.g. 700 and 00700), including deferred approvals.
   if (ctx.paper && (name === 'get_quote' || name === 'create_advice') && typeof args.code === 'string') {
     args.code = ds.normalizeCode(marketArg(args), args.code);

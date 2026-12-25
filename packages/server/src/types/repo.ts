@@ -223,7 +223,7 @@ export interface Repo {
 
   /* ── agent runs ────────────────────────────────────────────────────────── */
   createRun(input: Omit<RunRow, 'finishedAt' | 'summary' | 'error' | 'turns' | 'promptTokens' | 'completionTokens'> & Partial<RunRow>,
-    cacheSessionId?: string): RunRow;
+    cacheSessionId?: string, pipelineId?: string): RunRow;
   updateRun(id: string, patch: Partial<Omit<RunRow, 'id'>>): RunRow | undefined;
   getRun(id: string): RunRow | undefined;
   getRunCacheSessionId(id: string): string | null;
@@ -279,6 +279,7 @@ export interface Repo {
   /* ── P1-1 pending writes (approval mode) ───────────────────────────────── */
   addPendingWrite(input: PendingWriteRow): PendingWriteRow;
   getPendingWrite(id: string): PendingWriteRow | undefined;
+  pendingIpoArgs(): string[];
   listPendingWrites(status?: PendingWriteStatus, limit?: number): PendingWriteRow[];
   /** D5: filter by run **in SQL**, so a busy table cannot hide an old run's rows. */
   listPendingWritesByRun(runId: string, limit?: number): PendingWriteRow[];

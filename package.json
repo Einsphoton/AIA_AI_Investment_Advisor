@@ -31,6 +31,8 @@
     "preview:financials": "npm run build:server && node node_modules/rollup/dist/bin/rollup -c packages/web/rollup.preview.config.mjs && node packages/web/dist-test/preview-financials.js",
     "e2e:agent": "npm run build:server && node scripts/e2e-agent.mjs",
     "eval:agent": "npm run build:server && node scripts/eval-agent.mjs",
+    "agent:replay": "node scripts/agent-replay.mjs",
+    "agent:evidence": "node scripts/agent-evidence.mjs",
     "agent:stats": "node scripts/agent-stats.mjs",
     "trace": "node scripts/export-trace.mjs",
     "check:deploy": "node scripts/check-deploy.mjs",

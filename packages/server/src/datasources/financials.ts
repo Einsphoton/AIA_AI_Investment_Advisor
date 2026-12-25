@@ -850,27 +850,36 @@ export async function emFinancials(
 export function compactFinancials(financials: Financials, maxPeriods = 4): Record<string, unknown> {
   const statements: Record<string, unknown> = {};
   const unavailable: Array<{ table: string; reason: string }> = [];
-  let columns: string[] = [];
-
+  // Statements often lag one another. Never label a June balance as September
+  // merely because both providers put their newest observation in column zero.
+  const take = Math.max(1, maxPeriods);
+  const labelsByDate = new Map<string, string>();
+  for (const st of financials.statements) if (st.available) {
+    for (const period of st.periods.slice(0, take)) {
+      if (!labelsByDate.has(period.reportDate)) labelsByDate.set(period.reportDate, period.period);
+    }
+  }
+  const dates = [...labelsByDate.keys()].sort().reverse();
+  const columns = dates.map(date => labelsByDate.get(date)!);
   for (const statement of financials.statements) {
     if (!statement.available) {
       unavailable.push({ table: statement.label, reason: statement.reason ?? '不可用' });
       continue;
     }
-    const periods = statement.periods.slice(0, Math.max(1, maxPeriods));
-    if (periods.length > columns.length) columns = periods.map((item) => item.period);
+    const byDate = new Map(statement.periods.slice(0, take).map(p => [p.reportDate, p]));
+    const periods = dates.map(date => byDate.get(date));
     const labels: string[] = [];
     for (const period of periods) {
-      for (const line of period.lines) if (!labels.includes(line.label)) labels.push(line.label);
+      for (const line of period?.lines ?? []) if (!labels.includes(line.label)) labels.push(line.label);
     }
     const rows: Record<string, Array<number | null>> = {};
     for (const label of labels) {
-      rows[label] = periods.map((period) => period.lines.find((line) => line.label === label)?.value ?? null);
+      rows[label] = periods.map((period) => period?.lines.find((line) => line.label === label)?.value ?? null);
     }
     statements[statement.kind] = {
       label: statement.label,
       ...(statement.note ? { note: statement.note } : {}),
-      cumulative: periods.map((period) => (period.cumulative ? '累计' : '单季')),
+      cumulative: periods.map((period) => !period ? null : period.cumulative ? '累计' : '单季'),
       lines: rows,
     };
   }
@@ -880,6 +889,7 @@ export function compactFinancials(financials: Financials, maxPeriods = 4): Recor
     currency: financials.currency,
     standard: financials.standard,
     periods: columns,
+    reportDates: dates,
     unit: `金额=${financials.currency}，每股=${financials.currency}/股，比率=%`,
     statements,
     highlights: financials.highlights,

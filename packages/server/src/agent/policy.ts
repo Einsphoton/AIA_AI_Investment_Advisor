@@ -33,6 +33,7 @@ import type { AuditRow, PendingWriteRow } from '../types/models.js';
 import type { Repo } from '../types/repo.js';
 import {
   setToolInterceptor,
+  preflightIpo,
   type ToolCallDecision,
   type ToolContext,
   type ToolExecution,
@@ -106,6 +107,12 @@ function beforeCall(
   }
 
   if (risk === 'write' && policy.requireWriteApproval === true && !inApprovalBypass()) {
+    if (name === 'save_ipo_analysis') {
+      try {
+        const issue = preflightIpo(ctx.repo, args);
+        if (issue) return { action: 'deny', result: issue };
+      } catch { return { action: 'deny', result: approvalUnavailableResult(name) }; }
+    }
     const summary = ctx.paper && name === 'create_advice' ? `模拟单 · ${describeWrite(name, args)}` : describeWrite(name, args);
     const row: PendingWriteRow = {
       id: randomUUID(),
@@ -113,7 +120,9 @@ function beforeCall(
       sessionId: ctx.sessionId ?? null,
       tool: name,
       args: stringify(ctx.paper && (name === 'create_advice' || name === 'create_option_advice')
-        ? { ...args, paperPersona: ctx.paper.persona, paperQuote: ctx.quotes?.get(
+        ? { ...args, paperPersona: ctx.paper.persona,
+            paperFinancialDate: ctx.financialDates?.get(`${args.market}:${args.type}:${String(args.code).trim().toUpperCase()}`),
+            paperQuote: ctx.quotes?.get(
             `${args.market}:${args.type}:${String(args.code).trim().toUpperCase()}`) } : args),
       summary,
       risk,

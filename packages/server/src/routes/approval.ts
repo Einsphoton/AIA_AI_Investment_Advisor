@@ -112,19 +112,23 @@ export async function registerApprovalRoutes(app: FastifyInstance): Promise<void
 
     if (row.tool === 'create_advice' || row.tool === 'create_option_advice') {
       const persona = repo.getSettings().persona;
-      const original = JSON.parse(row.args) as { paperPersona?: string; reviewId?: string; paperQuote?: Quote; type: string };
+      const original = JSON.parse(row.args) as { paperPersona?: string; reviewId?: string; paperQuote?: Quote; paperFinancialDate?: string; type: string };
       if (original.paperPersona === persona) {
         if (!row.runId || repo.getRun(row.runId)?.status !== 'done') throw conflict('仅允许审批正常完成的模拟任务');
         ctx.paper = readBook(repo, persona);
         const quote = original.paperQuote;
-        if (quote) ctx.quotes = new Map([[`${quote.market}:${original.type}:${quote.code.toUpperCase()}`, quote]]);
+        if (quote) {
+          const key = `${quote.market}:${original.type}:${quote.code.toUpperCase()}`;
+          ctx.quotes = new Map([[key, quote]]);
+          if (original.paperFinancialDate) ctx.financialDates = new Map([[key, original.paperFinancialDate]]);
+        }
       } else if (!original.paperPersona && original.reviewId && reviewCandidate(repo, original.reviewId, new Date(), row.id)) {
         ctx.batchId = `review:${original.reviewId}`;
       } else throw conflict('审批与当前模拟性格或复核条件不匹配，请驳回后重新分析');
     }
     const initialOrders = ctx.paper?.orders.length ?? 0;
     const result: ToolExecution = await runWithApprovalBypass(() => executeTool(row.tool, row.args, ctx));
-    if (!result.ok && (ctx.paper || ctx.batchId.startsWith('review:'))) throw conflict(result.summary);
+    if (!result.ok && (row.tool === 'save_ipo_analysis' || ctx.paper || ctx.batchId.startsWith('review:'))) throw conflict(result.summary);
     if (result.ok && ctx.paper) commitOrders(repo, ctx.paper.persona, ctx.paper.orders.slice(initialOrders));
     const decidedAt = new Date().toISOString();
     const pending = repo.updatePendingWrite(id, {

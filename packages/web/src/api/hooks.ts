@@ -107,6 +107,7 @@ export interface AgentStreamState {
   steps: AgentStep[];
   text: string;
   progress: RunProgress | null;
+  pipeline: Extract<AgentEvent, { type: 'pipeline-progress' }> | null;
   /** Entities created/updated by the run — useful to trigger a list reload. */
   entities: AgentEntityEvent[];
   /** Tool call/result pairs, in arrival order (chat renders these inline). */
@@ -129,6 +130,7 @@ const INITIAL: AgentStreamState = {
   steps: [],
   text: '',
   progress: null,
+  pipeline: null,
   entities: [],
   toolEvents: [],
   budget: null,
@@ -147,6 +149,11 @@ export interface AgentStreamApi extends AgentStreamState {
   onEntity?: (entity: AgentEntityEvent) => void;
 }
 
+/** A run can finish before a long prefetch. EOF without done is not success. */
+export function closeStream(state: AgentStreamState): AgentStreamState {
+  return state.running ? { ...state, running: false, finished: null } : state;
+}
+
 export function useAgentStream(onEntity?: AgentStreamApi['onEntity']): AgentStreamApi {
   const [state, setState] = useState<AgentStreamState>(INITIAL);
   const handleRef = useRef<StreamHandle | null>(null);
@@ -155,18 +162,19 @@ export function useAgentStream(onEntity?: AgentStreamApi['onEntity']): AgentStre
   onEntityRef.current = onEntity;
 
   const apply = useCallback((recipe: (previous: AgentStreamState) => AgentStreamState) => {
-    setState((previous) => {
-      const next = recipe(previous);
-      stateRef.current = next;
-      return next;
-    });
+    // SSE may deliver run-finished, done and EOF in the same React batch.
+    stateRef.current = recipe(stateRef.current);
+    setState(stateRef.current);
   }, []);
 
   const handleEvent = useCallback(
     (event: AgentEvent) => {
       switch (event.type) {
+        case 'pipeline-progress':
+          apply((p) => ({ ...p, pipeline: event, progress: null, finished: null }));
+          break;
         case 'run-started':
-          apply((p) => ({ ...p, running: true, runId: event.runId, kind: event.kind, title: event.title, error: null, finished: null }));
+          apply((p) => ({ ...p, running: true, runId: event.runId, kind: event.kind, title: event.title, progress: null, finished: null }));
           break;
         case 'step':
           apply((p) => {
@@ -232,8 +240,8 @@ export function useAgentStream(onEntity?: AgentStreamApi['onEntity']): AgentStre
     (path: string, body?: unknown) => {
       apply(() => ({ ...INITIAL, running: true }));
       const handle = streamPost(path, body ?? {}, {
-        onEvent: handleEvent,
-        onClose: () => apply((p) => ({ ...p, running: false })),
+        onEvent: event => { if (handleRef.current === handle) handleEvent(event); },
+        onClose: () => { if (handleRef.current === handle) apply(closeStream); },
       });
       handleRef.current = handle;
       return handle.done.then(() => stateRef.current);
@@ -243,7 +251,8 @@ export function useAgentStream(onEntity?: AgentStreamApi['onEntity']): AgentStre
 
   const cancel = useCallback(() => {
     handleRef.current?.cancel();
-    apply((p) => ({ ...p, running: false }));
+    handleRef.current = null;
+    apply(closeStream);
   }, [apply]);
 
   const reset = useCallback(() => apply(() => INITIAL), [apply]);

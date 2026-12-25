@@ -4,10 +4,10 @@
 
 | 层 | 选型 | 理由 |
 | --- | --- | --- |
-| 运行时 | Node.js ≥ 22.5（Docker 镜像 `node:24-alpine`） | 与 DeepSeek Harness / opencode 同为 TS 生态，Agent Loop 可直接借鉴其设计；本机已具备 |
+| 运行时 | Node.js ≥ 24（Docker 镜像 `node:24-alpine`） | 与前端共用 TS 类型和工具链 |
 | 后端 | Fastify 5 + TypeScript (ESM) | 轻量、SSE 与流式友好、插件生态成熟 |
 | 持久化 | 内置 `node:sqlite`（`DatabaseSync`） | **零原生依赖**，单文件数据库，轻量服务器友好；不需要 better-sqlite3 的编译链 |
-| Agent | 自研 Agent Loop（`packages/server/src/agent`） | 参考 opencode / Harness 的「消息 → 工具调用 → 工具结果 → 再推理」循环，含会话、步骤时间线、token 统计、工具白名单与轮次上限 |
+| Agent | 自研 Agent Loop（`packages/server/src/agent`） | 参考 Pi 的回合和工具调度思路，按任务回执收敛，独立处理模型上下文、持久化和风控 |
 | LLM | 任意 OpenAI 兼容 `chat/completions` | 默认 DeepSeek，可切 OpenAI / Moonshot / Qwen / Ollama |
 | 行情数据 | 东方财富 / 腾讯 / 天天基金 / Bing（全部零 Key） | 见 `docs/SOURCES.md`，实测可用；Key 型数据源作为可选增强 |
 | 前端 | React 19 + React Router 7 + **Rollup 7 + TypeScript** + ECharts 6 | 图表（K 线/净值曲线）成熟；Rollup + tsc 均为纯 JS，构建产物由后端静态托管 |
@@ -166,20 +166,29 @@ crisis_assessments(id TEXT PRIMARY KEY, run_id TEXT, created_at TEXT, title TEXT
 
 ## 4. Agent 设计（核心）
 
-### 4.1 Loop
+### 4.1 按回执收敛的回合引擎
 
+`loop.ts` 只负责开启运行、连接各模块和结算。`turn-engine.ts` 不依赖数据库、具体投资品种或模型供应商。
+
+```text
+run-io.seed → research-plan（回执、待办、完成条件）
+   ↓
+drive → 检查取消 / 已完成 / 轮次与步骤 / 停滞
+   ↓
+model-context.prepare → model-session.infer → 无工具：补一次缺口或结束
+   ↓ 有工具
+校验调用 ID → dispatch → tool-session → 只读滚动并发，写操作等前序全部结束
+   ↓ 原顺序回执（含未执行的占位）
+run-io.persist 原始轨迹 + model-context.append 模型视图 → 下一轮
+   ↓ 结束
+检查必需回执 → 可选无工具收尾 → 复核模拟草稿并事务提交 → run-finished
 ```
-run(session, systemPrompt, userGoal)
-  ├─ toolRegistry（JSON Schema 工具定义，白名单按 run.kind 过滤）
-  ├─ while turns < AGENT_MAX_TURNS:
-  │    ├─ llm.chat(messages, tools)         # OpenAI 兼容，支持 tool_calls
-  │    ├─ 无 tool_calls → 收集最终文本 → 结束
-  │    ├─ 对每个 tool_call：emit('tool-call') → 执行 → emit('tool-result') → 追加 tool 消息
-  │    └─ 每步 emit('step')，写入 agent_steps（可被 UI 轮询/SSE 展示）
-  ├─ 预算控制：估算 token、限制轮次与工具调用数
-  ├─ 错误处理：工具异常转成结构化 tool 消息让模型自我纠正（最多 3 次同类失败）
-  └─ 结束：写入 agent_runs.summary，emit('run-finished')
-```
+
+- `discovery.ts` 记录本轮检索和分品种证据。新标的入池看此前工具轮的报价、行情和对应财报或基金资料；不得把与写操作同时生成的查询当作已读证据。按设置的质量门槛、数量和审批状态控制入池，允许零新增。持仓、模拟敞口、过期研究和异常价格优先复核。
+- `services/asset-review.ts` 对新抓取的证据和持仓报告做限时指纹复核；`report-chart.ts` 从同口径预取财报渲染趋势图，审批、审计与写入用同一份渲染结果。`services/ipo-window.ts` 与 `agent/budget.ts` 分别负责申购日期和跨批次预算校验，不改变模拟账户。
+- `research-plan.ts` 从原始批次和回执重建待办；持仓、新股、简报、危机评估都不能用口头结论替代。必需回执已齐就结束，不额外调用模型生成摘要。待审批与已提交分别展示。
+- `model-context.ts` 在新证据进入时生成紧凑视图；常规轮只计算追加部分。窗口不足才合并历史，恢复请求使用独立视图。`agent_run_messages` 和工具证据保留原始内容，不用模型摘要覆盖原件。
+- `model-session.ts` 独立处理流式响应、重试和用量；`tool-session.ts` 限制已公布的工具目录，处理幂等、重复查询展开及写后失效。服务端再次校验写权限与交易约束。
 
 ### 4.2 工具集（供 LLM 调用）
 
@@ -224,9 +233,9 @@ run(session, systemPrompt, userGoal)
 
    **可分析范围 = 持股 ∪ 现金**（`optionAdviceScope`）：覆盖式卖 Call 的担保物是**持股**，现金担保卖 Put 的担保物是**现金**，两者任一存在就有可分析范围。只有「没有港股/美股持股 **且** 各市场现金都是 0」才算没有担保物（此时目标里会写清缺的是哪一种担保物）。账户没有持股但填了现金时，阶段从**观察池**（在池的港股/美股股票与 ETF，按优质分排序、每市场最多 2 个）取标的预筛 `cash_secured_put` 候选 —— **卖 Put 不需要先持股**。预取并发 2 条，且 `POST /api/options/analyze` 要等预取完才返回 `runId`（期权链很重：港股每日报告 ≈ 6.7MB、约 30–60s；CBOE 单请求可达数分钟），期间按钮在转、进度见「活动」页。
    `screen_option_candidates` 对每个候选返回服务端算好的 `maxContracts`（卖 Put = 可用现金 ÷ (行权价 × 乘数)，卖 Call = 持股 ÷ 乘数，上限 50）：模型默认只卖 1 张，实际张数必须由这个数字决定，否则权利金收入会被严重低估（这条曾导致模型以「每张只有几十港元」为由放弃整个策略）。
-6. **AI 投资建议**（`POST /api/advice/generate`）：先跑 1–5（含经济危机预测）→ 结合持仓、预算、性格、在招新股、**已在手的期权担保占用与最新危机风险档位** → 生成买/卖股票建议（`create_advice`）→ 写入 `advice` 表，`status=pending`。期权阶段排在股票建议之前，正是为了让股票建议看到被卖 Put 占用的现金，避免同一笔钱被两条建议重复使用。
+6. **AI 投资建议**：所选研究阶段全部成功后，比较分市场的收益、超额、回撤、持仓逻辑和候选机会。`get_quote` 提供当前模拟账本的数量上限；`create_advice` 只暂存模拟限价单，完成后重新校验并在事务中写入模拟账本。未成交挂单不能当作已成交，真实资产与交易流水不会因此改变。
 
-六条流水线共用同一个 Loop 与工具集，仅系统提示词与目标不同（`DEFAULT_WRITES` 按 kind 限定可写域，
+各阶段使用同一个回合引擎，独立配置工具、提示和回执策略（`DEFAULT_WRITES` 按 kind 限定可写域，
 如 `ipo-analysis` 只能写 `ipo`，`option-advice` 只能写 `advice`，`crisis-analysis` 只能写 `crisis`）；调度器（interval/daily）的每个任务可选
 开关五个步骤（资产 / 标的 / 打新 / 投资建议，以及**危机预测——可选、缺省关闭**），复用 `POST /api/agent/run-now` 的同一套流程。**期权卖权没有独立的定时开关**：它跟随
 「投资建议」步骤（`mergeTaskFlags` 里 `skipOption = !runAdvice`），另有全局总开关
@@ -274,9 +283,9 @@ run(session, systemPrompt, userGoal)
 - 页面只通过 `useAgentRefresh(reload)` 订阅「写入事件 + 运行结束」来刷新自己的列表，
   不再各自持有流；`/chat` 保持内联（对话答复本身就是页面内容）。
 
-### 4.4 Harness 治理能力（P0/P1）
+### 4.4 运行边界与诊断
 
-在基础 Loop 之上补了成熟 Harness 必需的六项能力，全部有单测/回归护栏：
+各模块按下列职责协作：
 
 | 能力 | 实现位置 | 说明 |
 | --- | --- | --- |
@@ -286,12 +295,12 @@ run(session, systemPrompt, userGoal)
 | **写入审计** | `agent/policy.ts` + 表 `audit_log` | 每次工具调用落一行：run/session、工具、风险、outcome（executed/denied/deferred/failed）、实体、参数摘要；审计失败永不影响 run |
 | **人工审批** | `agent/policy.ts` + 表 `pending_writes` + `routes/approval.ts` | `requireWriteApproval=true` 时写操作不直接落库，进入待审批；批准才真正执行（`runWithApprovalBypass` 单次放行 + 审计） |
 | **MCP 接入** | `agent/mcp.ts` + `services/mcp-manager.ts` + `routes/mcp.ts` | JSON-RPC 2.0（initialize → tools/list → tools/call），stdio 与 http 两种传输且**可注入**（沙箱/测试用进程内替身）；工具以 `mcp__<server>__<tool>` 动态并入工具表，风险 `external`；单服务器失败被隔离 |
-| **轨迹回放与续跑** | `agent/loop.ts` + 表 `agent_run_messages` + `routes/runs.ts` | 每条消息持久化；`GET /api/agent/runs/:id/trace` 回放完整轨迹；`POST /api/agent/runs/:id/resume` 从轨迹继续（受同一把流水线锁保护，`status='done'` 拒绝续跑）。续跑拿到**与全新运行相同的轮次预算**（`AGENT_RESUME_TURNS`；过去只追加 8 轮，跑不完一个流水线阶段，自动续跑因此反复撞轮次上限）；预算/步数用尽且一句正文都没有时，追加**一次不带工具的「收尾作答」**（P1-4），把工具循环的「预算耗尽」变成一份结论而不是失败（`summary` 标注结论是在预算用尽后给出的），并让失败文案如实区分轮次上限 / 步数上限 / 空结论 |
-| **并行工具执行（P2）** | `agent/loop.ts` + `AGENT_TOOL_CONCURRENCY` | 同一条 assistant 消息里的 `read`/`external` 工具**并发执行**（默认上限 4），`write` 工具作为**屏障**串行且保持原顺序；结果仍按模型给出的顺序落库，轨迹保持确定性、可回放 |
+| **轨迹回放与续跑** | `agent/run-io.ts` + 表 `agent_run_messages` + `routes/runs.ts` | 每条消息持久化；`GET /api/agent/runs/:id/trace` 回放完整轨迹；`POST /api/agent/runs/:id/resume` 从轨迹继续（受同一把流水线锁保护，`status='done'` 拒绝续跑）。续跑拿到**与全新运行相同的轮次预算**（`AGENT_RESUME_TURNS`；过去只追加 8 轮，跑不完一个流水线阶段，自动续跑因此反复撞轮次上限）；无必填回执缺口且预算/步数用尽又没有结论时，最多追加**一次不带工具的「收尾作答」**（P1-4），把工具循环的「预算耗尽」变成一份结论而不是失败（`summary` 标注结论是在预算用尽后给出的），并让失败文案如实区分轮次上限 / 步数上限 / 空结论 |
+| **并行工具执行（P2）** | `agent/turn-engine.ts` + `AGENT_TOOL_CONCURRENCY` | 同一条 assistant 消息里的 `read`/`external` 工具**并发执行**（默认上限 4），`write` 工具作为**屏障**串行且保持原顺序；结果仍按模型给出的顺序落库，轨迹保持确定性、可回放 |
 | **上游失败重试（P2）** | `agent/llm.ts` + `LLM_MAX_RETRIES` / `LLM_RETRY_BASE_MS` | 429 / 408 / 5xx / 网络错误做指数退避 + 抖动重试（默认 3 次），尊重 `Retry-After`（上限 30s，防止异常头拖死请求）；取消与确定性 4xx **永不**重试 |
 | **定时流水线自动续跑** | `services/auto-retry.ts` + `services/scheduler.ts` + `kv:scheduler:inFlight` / `kv:scheduler:autoRetry` + `GET /api/agent/retry` | 调度器启动的流水线失败后先做**失败分类**：LLM 429 / 5xx / 网络 / 超时 / 客户端内重试后仍空回复、轮次上限（`达到最大推理轮次`）、进程中断（`运行被中断…`）、未知瞬时错误 → **可重试**；未配置 API Key（`未配置 API Key`）/ 401·403 / 402 / 404 / 用户取消（`已取消`）/ 无持久化轨迹 → **不重试**（例外：若整个续跑任务是 resume 且所有阶段都报无轨迹，改判为 `kind='pipeline'` 整条重跑一次，而不是就此停止）。可重试时按约 2 → 10 → 30 分钟（±15% 抖动、下限 30 秒，最多 3 次）从 `agent_run_messages` 走与手动「一键续跑」**同一条 resume 路径**续跑失败的 run（不重跑已完成阶段），计划落在 `kv`，重启不丢；启动后 ~45 s 自愈被中断的定时流水线（有轨迹则续跑并补跑这一轮未执行的阶段，已完成的与续跑成功的阶段都跳过；无轨迹则整条重跑一次、同样跳过已完成阶段；`failStaleRuns` 仍先把中断行标成 `error` 并保留已花 token）。`Scheduler.nextRunAt()` / `plan()` 在有续跑待执行时插入合成项 `自动续跑 · 第 N/3 次`，所以界面「下次运行」反映的是续跑时间。与手动流水线共用同一把锁，锁被占用时顺延 ~2 分钟且不消耗次数；3 次用完只记日志。手动入口失败仍直接报给用户、**不会**自动续跑；续跑成功后原失败 run 的 `error` 会追加 `已自动续跑` 标记（`status` 仍是 `error`、已花 token 不回滚），`POST /api/agent/runs/:id/resume` 对它返回 **409**） |
 | **提示注入加固（P2）** | `agent/tools.ts` + `agent/prompts.ts` | 所有 `external` 工具（含 MCP）返回正文被包进 `<<UNTRUSTED_WEB_CONTENT>> … <</UNTRUSTED_WEB_CONTENT>>` 并标注「是数据不是指令」；命中注入模式时额外给出 ⚠️ 告警；系统提示词第 8 条要求忽略其中任何指令 |
-| **思考模型兼容（reasoning_content）** | `agent/llm.ts` + `agent/loop.ts` + 表 `agent_run_messages` | DeepSeek 类思考模型要求 assistant 工具消息把思考轨迹回传，否则多轮工具循环在第 2 轮被 HTTP 400 打死（生产实测：`watchlist-analysis` 第 5 轮整批失败）。现已在流式/非流式两条路径累积并回传，且随轨迹落库，续跑同样带上；若厂商反过来拒绝该字段，则按错误指向翻转一次回传开关并重试 |
+| **思考模型兼容（reasoning_content）** | `agent/llm.ts` + `agent/run-io.ts` + 表 `agent_run_messages` | DeepSeek 类思考模型要求 assistant 工具消息把思考轨迹回传，否则多轮工具循环在第 2 轮被 HTTP 400 打死（生产实测：`watchlist-analysis` 第 5 轮整批失败）。现已在流式/非流式两条路径累积并回传，且随轨迹落库，续跑同样带上；若厂商反过来拒绝该字段，则按错误指向翻转一次回传开关并重试 |
 | **建议结果追踪** | `services/advice-outcomes.ts` + 表 `advice_outcomes` | 把「建议靠不靠谱」变成可计算的数字：每条建议按**建议日之后第一个交易日**收盘建基准（无前视偏差），与同区间基准指数比较，产出方向调整收益、超额、区间极值、胜率/跑赢率。全部确定性、可重建、幂等；样本不足的条目只计入 `unmeasured`，绝不进胜率分母 |
 | **机械落地校验** | `agent/validation.ts` + `agent/evidence.ts` + `tools.ts` | 能用算术判定的约束不再只写在提示词里：① 交易单位（A股/场内基金买入 100 股整数倍、科创板 ≥200、卖出可清零股，港美股不校验）**硬拦**；② 单笔买入金额 ≤ 当月预算剩余**硬拦**（与「是否用尽」互补）；③ 质量分/预期收益/目标价范围与「目标价↑但预期收益为负」这类自相矛盾**硬拦**；④ 正文里 5 位以上有效数字能否在**本次 run 的工具返回**里找到出处 —— 只**告警**不拦截（派生值、四舍五入、7000 字符截断都会造成合理的"找不到"，宁可提示不可误杀）。证据在 `executeTool` 内即时累积（同批工具结果尚未落库，读库会漏证据），run 结束释放 |
 | **可观测与评测（P2）** | `scripts/{export-trace,e2e-agent,eval-agent}.mjs` | `npm run trace` 离线导出任意 run 的轨迹 JSON；`npm run e2e:agent` 真实模型端到端冒烟（对话 / 工具 / 流水线）；`npm run eval:agent` 用固定 4 场景给**真实模型**打分（工具选择、数字有据、数据缺失是否如实说明而非编造） |

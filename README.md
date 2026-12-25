@@ -260,6 +260,7 @@ npm run probe:sources
 | `LLM_API_KEY` | 空 | 留空则启动后在设置页填写（只存本地 SQLite） |
 | `LLM_MODEL` | `deepseek-chat` | 模型名 |
 | `LLM_TIMEOUT_MS` | `180000` | 单次 LLM 请求超时 |
+| `AIA_PIPELINE_TOKEN_BUDGET` | `0`（关闭） | 单次流水线 Token 保护，跨阶段、批次和 HTTP 重试。按估算输入和预留输出判断，非账单硬上限。[统计与限制](docs/AGENT-OPTIMIZATION.md#整次任务的-token-保护) |
 | `TAVILY_API_KEY` / `SERPER_API_KEY` / `BRAVE_API_KEY` | 空 | 可选，配置后优先用于联网检索 |
 | `FINNHUB_API_KEY` / `ALPHAVANTAGE_API_KEY` / `FMP_API_KEY` | 空 | 可选，美股/港股基本面增强 |
 | `AIA_VERSION` | 根 `package.json` 的 `version` | 覆盖版本号（一般不用改：版本号以 `package.json` 为唯一来源） |
@@ -335,11 +336,11 @@ AIInvestmentAdvisor/
 
 | 关注点 | 选择 | 理由 |
 | --- | --- | --- |
-| 运行时 | Node.js 24 | 内置 `node:sqlite`，**零原生依赖**；无需 Python 环境；与 opencode / DeepSeek Harness 同为 TS 生态 |
+| 运行时 | Node.js 24 | 内置 `node:sqlite`，**零原生依赖**；无需 Python 环境 |
 | 后端框架 | Fastify 5 | 轻量、原生 SSE/流式友好、插件生态成熟 |
 | 数据库 | 内置 `node:sqlite`（单文件） | 轻量服务器零运维；WAL 模式；备份就是复制一个文件 |
 | 构建工具 | `tsc` + `Rollup`（**纯 JS**） | 不依赖 esbuild/SWC 等会 spawn 原生子进程的工具，Windows/macOS/Linux/Alpine 行为一致；也便于在受限 CI 与沙箱中构建 |
-| Agent | 自研 Agent Loop | 参考 opencode / Harness 的「消息 → 工具调用 → 工具结果 → 再推理」循环，含工具白名单、轮次上限、步骤时间线与 token 统计（见 `docs/ARCHITECTURE.md` §4） |
+| Agent | 自研 Agent Loop | 参考 Pi 的回合与工具调度思路。研究任务按回执收敛，模型上下文与审计轨迹独立，报价时试算模拟仓位（见 `docs/ARCHITECTURE.md` §4） |
 | LLM | 任意 OpenAI 兼容 `chat/completions` | 默认 DeepSeek，可换 OpenAI / Moonshot / Qwen / 本地 Ollama |
 
 ### 数据模型（SQLite）

@@ -1,3 +1,4 @@
+import { seedResearch } from './research-fixture.js';
 /**
  * P1-1: audit / pending-write approval routes + P1-3 trace & resume routes.
  *
@@ -551,9 +552,10 @@ test('模拟审批：失败运行拒绝提交，正常运行只进入模拟账�
   const persona = repo.getSettings().persona;
   const previous = readBook(repo, persona).orders.length;
   const now = new Date().toISOString();
+  seedResearch(repo, '600009', now);
   const args = { code: '600009', market: 'CN', type: 'stock', action: 'buy', targetShares: 100,
-    targetPrice: 5, reason: '测试审批', paperPersona: persona,
-    paperQuote: { code: '600009', market: 'CN', name: '模拟样本', price: 5, source: 'eastmoney', updatedAt: now } };
+    targetPrice: 5, reason: '测试审批', counterEvidence:'需求下滑', invalidation:'复查下季收入', paperPersona: persona,
+    paperFinancialDate: now.slice(0,10), paperQuote: { code: '600009', market: 'CN', name: '模拟样本', price: 5, source: 'eastmoney', updatedAt: now } };
   for (const status of ['error', 'done'] as const) {
     const runId = randomUUID();
     repo.createRun({ id: runId, kind: 'advice', status, target: null, title: '模拟', startedAt: now });
@@ -582,7 +584,8 @@ test('模拟单人工复核：未达标拒绝，达标后只生成一条待确�
   const post = () => app.inject({ method: 'POST', url });
   const account = book.accounts.find(a => a.market === 'CN')!;
   const before = repo.listTransactions().length;
-  book.orders.push({ id, runId: 'manual-test', code: '600010', name: '模拟测试', market: 'CN', type: 'stock',
+  seedResearch(repo, '600010', now.toISOString());
+  book.orders.push({ id, runId: 'manual-test', financialDate:now.toISOString().slice(0,10), code: '600010', name: '模拟测试', market: 'CN', type: 'stock',
     action: 'buy', limit: 5, shares: 100, reason: '测试', counterEvidence: '需求下行', invalidation: '下一季收入下降时复查', submitted: today, status: 'pending',
     quote: { price: 5, source: 'eastmoney', asOf: now.toISOString() } });
   try {
@@ -635,7 +638,8 @@ test('审批模式：只有带反证及失效条件的当日模拟单可申请�
     const book = readBook(repo, persona), a = book.accounts[0]!;
     a.history = Array.from({length:21}, (_,i) => ({ date:new Date(Date.parse(today)-(21-i)*86400000).toISOString().slice(0,10),
       equity:a.initial+i*2, benchmark:100 }));
-    const candidate = { id, runId, name:'复核', code:'600014', market:'CN' as const, type:'stock' as const, action:'buy' as const,
+    seedResearch(repo, '600014', now.toISOString());
+    const candidate = { id, runId, name:'复核', financialDate: now.toISOString().slice(0,10), code:'600014', market:'CN' as const, type:'stock' as const, action:'buy' as const,
       limit:3, shares:100, reason:'研究', submitted:today, status:'pending' as const, quote:{price:3,source:'test',asOf:now.toISOString()} };
     book.orders = [{ ...candidate, id:'fill', code:'600015', submitted:a.history[0].date, status:'filled', price:3,
       fee:0.3, filledAt:a.history[1].date }, candidate];

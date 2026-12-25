@@ -15,6 +15,7 @@
  *    不会把两次中签累加成两倍持仓；若期间已有卖出，删除会破坏账本，此时直接拒绝。
  */
 import crypto from 'node:crypto';
+import { ipoWindow, marketDay } from './ipo-window.js';
 import {
   IPO_REFRESH_MAX_PER_MARKET,
   MARKET_CURRENCY,
@@ -236,14 +237,28 @@ export function toIpoSubscriptionRow(dto: IpoSubscription): NewIpoSubscription {
 
 /* ────────────────────────────── 查询（列表 / 详情） ───────────────────────── */
 
+/** Keep the backup DTO lossless. Only the live view suppresses expired actions. */
+function liveOffer(row: IpoOfferRow, subscription: IpoSubscriptionRow | null): IpoOffer {
+  const offer = toIpoOffer(row, subscription);
+  offer.status = deriveIpoStatus(row, marketDay(row.market));
+  if (row.verdict === 'subscribe' && (ipoWindow(row) !== 'open' || subscription)) {
+    offer.advice = `【历史研究，非当前申购建议】\n${row.advice}`;
+    offer.verdict = null;
+    offer.suggestedShares = 0;
+  }
+  return offer;
+}
+
 export function listIpoPayload(
   repo: Repo,
   filter: { market?: Market; status?: IpoMarketStatus; q?: string; limit?: number } = {},
 ): IpoListResponse {
   const subs = new Map(repo.listIpoSubscriptions().map((row) => [row.offerUid, row]));
-  const rows = repo.listIpoOffers({ market: filter.market, status: filter.status, limit: filter.limit });
+  const rows = repo.listIpoOffers({ market: filter.market, limit: filter.status ? Number.MAX_SAFE_INTEGER : filter.limit });
   const items = rows
-    .map((row) => toIpoOffer(row, subs.get(row.uid) ?? null))
+    .map((row) => liveOffer(row, subs.get(row.uid) ?? null))
+    .filter(item => !filter.status || item.status === filter.status)
+    .slice(0, filter.limit && filter.limit > 0 ? filter.limit : 500)
     .filter((item) => (filter.q ? matches(item, filter.q) : true));
 
   const counts = {
@@ -292,7 +307,7 @@ export function requireIpoOffer(repo: Repo, idOrUid: string): IpoOfferRow {
 
 export function ipoOfferDetail(repo: Repo, idOrUid: string): IpoOffer {
   const row = requireIpoOffer(repo, idOrUid);
-  return toIpoOffer(row, repo.getIpoSubscription(row.uid) ?? null);
+  return liveOffer(row, repo.getIpoSubscription(row.uid) ?? null);
 }
 
 /* ──────────────────────────────── 刷新汇总 ───────────────────────────────── */
@@ -500,7 +515,7 @@ export function upsertManualIpoOffer(repo: Repo, input: IpoUpsertInput): IpoOffe
       note: input.note ?? '',
     });
   });
-  return toIpoOffer(row, repo.getIpoSubscription(uid) ?? null);
+  return liveOffer(row, repo.getIpoSubscription(uid) ?? null);
 }
 
 /* ───────────────────────────── 我的申购登记 ─────────────────────────────── */

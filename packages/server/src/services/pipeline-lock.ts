@@ -18,6 +18,8 @@
  *
  * Owner: agent-engine.
  */
+import { withPipelineUsage } from './pipeline-usage.js';
+
 export interface PipelineLockStatus {
   /** Human label of the holder, e.g. `scheduler:interval` / `manual:advice`. */
   label: string;
@@ -62,7 +64,7 @@ export async function runExclusive<T>(label: string, fn: () => Promise<T>): Prom
   const status: PipelineLockStatus = { label, startedAt: new Date().toISOString() };
   current = status;
   try {
-    return { ok: true, value: await fn() };
+    return { ok: true, value: await withPipelineUsage(label, fn) };
   } finally {
     // Always release — success, throw, or early return.
     if (current === status) current = null;

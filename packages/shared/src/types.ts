@@ -2071,6 +2071,7 @@ export interface InferenceMetrics {
 export type AgentEvent =
   | { type: 'run-started'; runId: string; kind: AgentRunKind; title: string }
   | { type: 'step'; step: AgentStep }
+  | { type: 'pipeline-progress'; stage: number; stages: number; label: string; processed: number; items: number }
   | { type: 'progress'; runId: string; done: number; total: number; label: string }
   | { type: 'text'; runId: string | null; delta: string }
   | { type: 'metrics'; runId: string; metrics: InferenceMetrics }
@@ -2094,6 +2095,7 @@ export type AgentEventType = AgentEvent['type'];
 export const AGENT_EVENT_TYPES: AgentEventType[] = [
   'run-started',
   'step',
+  'pipeline-progress',
   'progress',
   'text',
   'metrics',
@@ -2222,6 +2224,11 @@ export interface PaperOrder {
   /** Optional for pre-research ledgers. Required before manual review. */
   counterEvidence?: string;
   invalidation?: string;
+  /** Matched income and balance sheet cutoff, from server-verified evidence. */
+  financialDate?: string;
+  /** Model estimate, not a market quote or target price. */
+  intrinsicValue?: number;
+  valuationBasis?: string;
   quote: { price: number; source: string; asOf: string };
   status: 'pending' | 'filled' | 'expired';
   filledAt?: string;

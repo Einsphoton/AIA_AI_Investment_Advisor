@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { AgentRun } from '@aia/shared';
 import { createRepo } from '../src/db/repo.js';
 import { runAssetAnalysis, type PipelineContext } from '../src/services/analytics.js';
-import { runAdvice } from '../src/services/advice.js';
+import { runAdvice, runFullPipeline, PipelineFailureError } from '../src/services/advice.js';
 import type { AgentRunRequest } from '../src/types/agent.js';
 import { countMessagesTokens, estimateTokens } from '../src/agent/context.js';
 import { goalBudget, outputBudget, requestFrame } from '../src/agent/request-budget.js';
@@ -47,12 +47,13 @@ for (const window of [16_384, 48_000]) test(`资产分批：${window} 窗口，3
       async collectMacro() { macro++; return { items: ['数据'] }; },
       async collectInstrumentData(asset) {
         reads++;
-        return { data: { quote: { price: 100 }, financials: '报'.repeat(asset.code === '600000' ? 90000 : 1600) }, warnings: [] };
+        return { data: { quote: { code: asset.code, market: asset.market, price: 100, updatedAt: new Date().toISOString() }, financials: '报'.repeat(asset.code === '600000' ? 90000 : 1600) }, warnings: [] };
       },
     });
     assert.equal(run.status, 'done');
     assert.equal(macro, 1); assert.equal(reads, 37);
     assert.ok(requests.length >= Math.ceil(37 / 3));
+    assert.match(requests[0].goal, window === 16_384 ? /每轮仅写回一份/ : /每轮最多 2 份/);
     const batches = requests.map(r => JSON.parse(r.goal.split('\n').at(-1)!));
     assert.ok(batches.every(b => b.持仓明细.length <= 3));
     const rows = batches.flatMap(b => b.持仓明细);
@@ -132,5 +133,102 @@ test('中等候选池超过完整明细上限后，仍能逐项核对逻辑、�
       assert.equal(field('aiSummaryAt'), now);
       assert.ok(field('thesis').startsWith(`逻辑${i}，`));
     }
+  } finally { repo.close(); }
+});
+
+test('流水增长不膨胀默认持仓查询；按需分页可核对全量交易和持仓计算', async () => {
+  const { ctx, repo } = fixture(1, 48000);
+  const read = async (args: object) => {
+    const response = await executeTool('get_asset', JSON.stringify({ id: 'asset0', ...args }), {
+      repo, logger: ctx.logger, kind: 'advice', runId: 'ledger', batchId: 'ledger', sink() {}, allowWrites: new Set(), target: null });
+    assert.equal(response.ok, true);
+    return JSON.parse(response.content);
+  };
+  try {
+    const before = await read({});
+    for (let i = 0; i < 300; i++) repo.addTransaction({ id: `more-${i}`, assetId: 'asset0', kind: 'buy',
+      shares: 1, price: 80, fee: 0, tradeDate: '2026-01-06', note: i === 30 ? '长'.repeat(8000) : '',
+      source: 'manual', createdAt: new Date(1000 * i).toISOString() });
+    const after = await read({});
+    assert.equal(after.transactions, undefined);
+    assert.equal(after.asset.transactionCount, 301);
+    assert.equal(after.asset.shares, 400);
+    assert.equal(after.asset.avgCost, 80);
+    assert.ok(JSON.stringify(after).length < JSON.stringify(before).length + 100);
+    const ids = [];
+    let offset = 0;
+    do {
+      const page = await read({ offset });
+      assert.deepEqual(page.asset, after.asset);
+      ids.push(...page.transactions.map((t: {id: string}) => t.id));
+      assert.ok(page.nextOffset === null || page.nextOffset > offset);
+      offset = page.nextOffset;
+    } while (offset !== null);
+    assert.deepEqual(ids, repo.listTransactions('asset0').map(t => t.id));
+  } finally { repo.close(); }
+});
+
+
+test('预算保护是整次任务的停止条件，不会继续刷新标的或启动模拟决策', async () => {
+  const { ctx, repo, requests } = fixture(0, 48000);
+  try {
+    const run = ctx.agent.run;
+    ctx.agent.run = async request => ({ ...await run(request), status: 'error', error: '流水线 Token 预算不足' });
+    await assert.rejects(runFullPipeline(ctx), PipelineFailureError);
+    assert.deepEqual(requests.map(r => r.kind), ['asset-analysis']);
+  } finally { repo.close(); }
+});
+
+test('跨阶段共用只读工具前缀，末批简报权限只追加，普通批不获得写权限', () => {
+  const { repo } = fixture(0, 48000);
+  try {
+    const settings = repo.getSettings();
+    const first = requestFrame('asset-analysis',settings,['asset']).tools;
+    const last = requestFrame('asset-analysis',settings,['asset','briefing']).tools;
+    assert.deepEqual(last.slice(0,-1),first);
+    assert.equal(last.at(-1)?.function.name,'save_dashboard_briefing');
+    for (const tools of [requestFrame('watchlist-analysis',settings,['watchlist']).tools,
+      requestFrame('advice',settings,['advice']).tools]) {
+      assert.deepEqual(tools.slice(0,11),first.slice(0,11));
+      assert.ok(!tools.some(t=>t.function.name==='save_asset_analysis'));
+    }
+  } finally { repo.close(); }
+});
+
+test('跨阶段只读估值：18.64 重算盈亏与目标空间，旧自选不覆盖最新持仓结论，账本不变', async () => {
+  const { seedResearch } = await import('./research-fixture.js');
+  const { researchSnapshot } = await import('../src/services/research-evidence.js');
+  const { ctx, repo, requests } = fixture(1, 48000);
+  try {
+    const now = new Date().toISOString();
+    const old = new Date(Date.now() - 48 * 86400000).toISOString();
+    const watch = seedResearch(repo, '600000', old);
+    repo.updateWatchItem(watch.id, { targetPrice: 23.5, expectedReturn: 26.28 });
+    repo.updateAsset('asset0', { price: 18.93, priceAt: old, aiSummaryAt: now, aiSummary: '## 结论：持有，不加仓',
+      targetPrice: 21.5, qualityScore: 72, expectedReturn: 15.1 });
+    ctx.snapshot = researchSnapshot();
+    await runAssetAnalysis(ctx, undefined, { async collectMacro() { return {}; }, async collectInstrumentData() {
+      return { data: { quote: { code: '600000', market:'CN', price:18.64, updatedAt:now, source:'tencent' } }, warnings:[] };
+    } });
+    const batch = JSON.parse(requests[0].goal.split('\n').at(-1)!);
+    const h = batch.持仓明细[0].标的信息;
+    assert.equal(h.price, 18.64);
+    assert.equal(h.marketValue, 1864);
+    assert.equal(h.unrealizedPnlPct, -76.7); // fixture cost 80
+    assert.equal(h.targetPrice, undefined, '先独立估值，未提供上轮目标价');
+    assert.equal(batch.全组合概览.find((a: { market: string }) => a.market === 'CN').市值, 1864);
+    await runAdvice(ctx);
+    const goal = requests.at(-1)!.goal;
+    const [row] = JSON.parse(goal.split('持仓（含成本与盈亏）：')[1].split('\n')[0]);
+    assert.equal(row.price, 18.64);
+    assert.equal(row.目标空间, 15.34);
+    assert.match(row.aiSummary, /不加仓/);
+    assert.match(row.禁买, /目标价冲突.*持仓结论限制买入/);
+    const [candidate] = JSON.parse(goal.split('自选标的：')[1]);
+    assert.equal(candidate.targetPrice, 21.5);
+    assert.equal(candidate.buyMax, 0);
+    assert.equal(repo.getAsset('asset0')!.price, 18.93);
+    assert.equal(repo.getWatchItem(watch.id)!.priceAt, old);
+    assert.ok(requests.at(-1)!.complexDecision);
   } finally { repo.close(); }
 });

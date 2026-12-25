@@ -121,16 +121,21 @@ function buyBlock(account: PaperAccount, limits: RiskLimits, today: string): str
   return null;
 }
 
-export function checkRisk(book: PaperBook, account: PaperAccount, order: PaperOrder): string | null {
-  if (order.action === 'sell') return null;
+/** Shared by the pre-trade quote and the authoritative reservation. */
+export function buyingRoom(book: PaperBook, account: PaperAccount, code: string, day: string) {
   const limits = RISK_LIMITS[book.persona];
-  const block = buyBlock(account, limits, order.submitted);
-  if (block) return `暂停模拟加仓：${block}，仍可减仓`;
+  const block = buyBlock(account, limits, day);
   const { equity, sizes, committed } = exposure(book, account);
   const room = (cap: number, taken: number) => Math.max(0, equity * cap / 100 - taken);
-  const nameRoom = room(limits.singlePct, sizes.get(order.code) ?? 0);
+  const nameRoom = room(limits.singlePct, sizes.get(code) ?? 0);
   const grossRoom = room(limits.investedPct, committed);
-  const max = Math.min(nameRoom, grossRoom);
+  return { block, nameRoom, grossRoom, limits, max: block ? 0 : Math.min(nameRoom, grossRoom) };
+}
+
+export function checkRisk(book: PaperBook, account: PaperAccount, order: PaperOrder): string | null {
+  if (order.action === 'sell') return null;
+  const { block, nameRoom, grossRoom, limits, max } = buyingRoom(book, account, order.code, order.submitted);
+  if (block) return `暂停模拟加仓：${block}，仍可减仓`;
   if (order.limit * order.shares <= max + 1e-8) return null;
   const rule = nameRoom <= grossRoom ? `单标的上限 ${limits.singlePct}%` : `市场总仓位上限 ${limits.investedPct}%`;
   return `超过该性格${rule}，按限价最多 ${Math.floor((max + 1e-8) / order.limit)} 股（另须满足交易单位）`;

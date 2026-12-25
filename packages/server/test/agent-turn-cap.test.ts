@@ -1,3 +1,4 @@
+import { seedResearch } from './research-fixture.js';
 /**
  * 续跑预算 + 「轮次用尽后的收尾」回归测试（owner: agent-engine）。
  *
@@ -443,7 +444,7 @@ test('最后一轮修正风控退单后，只有明确确认完整草稿才提�
     const prompts: Record<string, unknown>[] = [];
     const fake = await startFakeLlm(({ requestNo, body }, res) => {
       prompts.push(body);
-      if (requestNo === 1) return writeCalls(res, requestNo, [['get_quote', quote]]);
+      if (requestNo === 1) return writeCalls(res, requestNo, [['get_quote', quote], ['get_financials', quote]]);
       if (requestNo === 2) return writeCalls(res, requestNo, [['list_watchlist', {}]]);
       if (requestNo === 3) return writeCalls(res, requestNo, [['create_advice', { ...order, targetShares: 200 }], ['list_watchlist', {}]]);
       if (requestNo === 4) return writeCalls(res, requestNo, [['create_advice', { ...order, targetShares: 100 }]]);
@@ -452,14 +453,23 @@ test('最后一轮修正风控退单后，只有明确确认完整草稿才提�
     const { repo, dir, deps } = tempRepo(fake.baseUrl);
     const fetch = globalThis.fetch;
     try {
+      seedResearch(repo);
       repo.saveSettings({ persona: 'balanced', budget: { ...repo.getSettings().budget, CN: 20_000 } });
       clearHttpCache();
       globalThis.fetch = (input, init) => String(input).startsWith(fake.baseUrl)
-        ? fetch(input, init) : Promise.resolve(Response.json({ data: { f43: 2900, f57: quote.code, f58: '报价样本', f59: 2 } }));
+        ? fetch(input, init) : String(input).includes('reportName=')
+        ? Promise.resolve(Response.json({ result: { data: [{ REPORT_DATE: new Date().toISOString().slice(0, 10),
+            TOTAL_OPERATE_INCOME: 100, TOTAL_ASSETS: 200, NETCASH_OPERATE: 15 }] } }))
+        : Promise.resolve(Response.json({ data: { f43: 2900, f57: quote.code, f58: '报价样本', f59: 2 } }));
       const run = await runAgent(deps, { kind: 'advice', title: '模拟决策', goal: '测试', maxTurns: 4 });
       assert.equal(run.turns, 4);
       assert.equal(fake.requests(), 5);
-      assert.deepEqual((prompts[2].tools as LlmToolSchema[]).map(tool => tool.function.name).sort(), ['create_advice', 'get_quote']);
+      for (const [i, prompt] of prompts.slice(1, 4).entries()) {
+        assert.deepEqual(prompt.tools, prompts[0].tools, '收尾不替换工具目录');
+        const prev = prompts[i].messages as LlmMessage[];
+        assert.deepEqual((prompt.messages as LlmMessage[]).slice(0, prev.length), prev, '收尾提示只追加不移动');
+      }
+      assert.match((prompts[2].messages as LlmMessage[]).at(-1)!.content!, /仅允许 get_quote 和 create_advice/);
       assert.equal(run.steps.filter(step => step.toolName === 'list_watchlist').length, 1, '收尾阶段拒绝未开放的工具');
       assert.match(run.steps.find(step => step.toolName === 'create_advice' && step.status === 'error')!.detail, /单标的上限/);
       assert.equal(prompts[4].tools, undefined);
@@ -726,6 +736,14 @@ test('16 项持仓的全量研究从截断、无正文的 length 和请求超时
       { skipWatchlist: true, skipOption: true });
     assert.equal(run.kind, 'advice');
     assert.equal(run.status, 'done');
+    const plan = events.filter(e => e.type === 'pipeline-progress');
+    assert.deepEqual(plan.filter(e => !e.items).map(e => e.stage), [1, 2, 3, 4]);
+    assert.ok(plan.every(e => e.stages === 4));
+    assert.deepEqual(plan.filter(e => e.items === 16).map(e => e.processed), [0, 4, 8, 12]);
+    assert.deepEqual(plan.filter(e => e.items === 3).map(e => e.processed), [0]);
+    const positions = plan.map(e => (e.stage - 1 + (e.items ? e.processed / e.items : 0)) / e.stages);
+    assert.deepEqual(positions, [...positions].sort((a, b) => a - b));
+    assert.ok(positions.every(position => position < 1), '恢复、换批和最后一轮都不是整条流完成');
     assert.deepEqual([...recovered].sort(), ['asset', 'crisis', 'ipo']);
     assert.deepEqual(retryBatchSizes, [1, 1, 1]);
     assert.deepEqual(lengthRetryBudgets, [16_384, 16_384]);
@@ -798,4 +816,248 @@ test('被压缩的只读证据再次请求时恢复原文，同轮重复只回�
     await fake.stop();
     closeAndRemove(repo, dir);
   }
+});
+
+test('同批多份分析一次推理、各自独立回执，重复和越批写入均不生效', async () => {
+  const fake = await startFakeLlm(({ requestNo }, res) => writeCalls(res, requestNo,
+    ['aa', 'other', 'aa', 'bb'].map((id, i) => ['save_asset_analysis', { assetId: id, summary: `结论${i}-${id}` }])));
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    const now = new Date().toISOString();
+    for (const [i, id] of ['aa', 'bb', 'other'].entries()) repo.createAsset({ id, name: id, code: String(600000 + i),
+      market: 'CN', type: 'stock', currency: 'CNY', source: 'manual', note: '', price: 10, priceAt: now, prevClose: 10,
+      dayChangePct: 0, spark: [], createdAt: now });
+    const goal = '分析\n' + JSON.stringify({ 批次: 1, 持仓明细: ['aa','bb'].map(id => ({ 标的信息: { id } })) });
+    const run = await runAgent(deps, { kind: 'asset-analysis', goal, target: 'assets:batch:1:2/5', title: '批次合并' });
+    assert.equal(run.status, 'done', String(run.error));
+    assert.equal(fake.requests(), 1);
+    assert.equal(repo.getAsset('aa')!.aiSummary, '结论0-aa');
+    assert.equal(repo.getAsset('bb')!.aiSummary, '结论3-bb');
+    assert.equal(repo.getAsset('other')!.aiSummary, '');
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+test('整次流水线共用预算，按供应商用量结算；拦截不发请求、不自动续跑，新任务不继承旧用量', async () => {
+  const { runExclusiveOrThrow } = await import('../src/services/pipeline-lock.js');
+  const { classifyRunFailure } = await import('../src/services/auto-retry.js');
+  const { pipelineId } = await import('../src/services/pipeline-usage.js');
+  const fake = await startFakeLlm((_, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: '完成' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 14000, completion_tokens: 100 } }));
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  const previous = process.env.AIA_PIPELINE_TOKEN_BUDGET;
+  try {
+    process.env.AIA_PIPELINE_TOKEN_BUDGET = '30000';
+    const stage = () => runAgent(deps, { kind: 'watchlist-analysis', goal: '分析', title: '分阶段预算' });
+    let firstId: string | undefined;
+    await runExclusiveOrThrow('manual:advice', async () => {
+      firstId = pipelineId();
+      assert.match(firstId!, /^manual:advice\//);
+      assert.equal((await stage()).status, 'done');
+      assert.equal((await stage()).status, 'done');
+      const stopped = await stage();
+      assert.equal(stopped.status, 'error');
+      assert.match(stopped.error!, /流水线 Token 预算不足.*已计 28200/);
+      assert.equal(classifyRunFailure(stopped).retryable, false);
+      assert.equal(fake.requests(), 2);
+    });
+    assert.equal(pipelineId(), undefined);
+    await runExclusiveOrThrow('manual:advice', async () => {
+      assert.notEqual(pipelineId(), firstId);
+      assert.equal((await stage()).status, 'done');
+    });
+    assert.equal(fake.requests(), 3);
+  } finally {
+    if (previous === undefined) delete process.env.AIA_PIPELINE_TOKEN_BUDGET;
+    else process.env.AIA_PIPELINE_TOKEN_BUDGET = previous;
+    await fake.stop(); closeAndRemove(repo, dir);
+  }
+});
+
+test('缺少 usage 的 HTTP 回退不能绕过用量保护', async () => {
+  const { runExclusiveOrThrow } = await import('../src/services/pipeline-lock.js');
+  const fake = await startFakeLlm((_, res) => {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'stream_options not supported' } }));
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  const previous = process.env.AIA_PIPELINE_TOKEN_BUDGET;
+  try {
+    process.env.AIA_PIPELINE_TOKEN_BUDGET = '18000';
+    const run = await runExclusiveOrThrow('manual:advice', () => runAgent(deps,
+      { kind: 'watchlist-analysis', goal: '分析', title: 'HTTP 预算' }));
+    assert.match(run.error!, /流水线 Token 预算不足/);
+    assert.equal(fake.requests(), 1);
+  } finally {
+    if (previous === undefined) delete process.env.AIA_PIPELINE_TOKEN_BUDGET;
+    else process.env.AIA_PIPELINE_TOKEN_BUDGET = previous;
+    await fake.stop(); closeAndRemove(repo, dir);
+  }
+});
+
+test('标的高压写回仅缩短后续模型请求，不改数据库报告、回执或原始工具参数', async () => {
+  const symbol = { market: 'CN' as const, type: 'stock' as const, code: '600000' };
+  const aiSummary = '已核对的报告正文与风险。'.repeat(250);
+  const prompts: LlmMessage[][] = [];
+  const fake = await startFakeLlm(({ body, requestNo }, res) => {
+    prompts.push(body.messages as LlmMessage[]);
+    if (requestNo === 1) return writeCalls(res, requestNo, [['upsert_watch_item', { ...symbol, aiSummary, thesis: '投资逻辑' }]]);
+    writeTextTurn(res, FINAL_TEXT);
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  const fetch = globalThis.fetch;
+  try {
+    repo.saveSettings({ llm: { contextTokens: 16384, maxTokens: 4096 } });
+    clearHttpCache();
+    globalThis.fetch = (input, init) => String(input).startsWith(fake.baseUrl)
+      ? fetch(input, init) : Promise.resolve(Response.json({}));
+    const run = await runAgent(deps, { kind: 'watchlist-analysis', title: '标的压测', goal: '任务'.repeat(3000) });
+    assert.equal(run.status, 'done', run.error ?? '');
+    assert.equal(prompts.length, 2);
+    assert.deepEqual(prompts[1].slice(0, prompts[0].length), prompts[0]);
+    assert.match(JSON.stringify(run.steps), /省去已存报告正文/);
+    assert.match(JSON.stringify(run.steps), /相同的消息前缀 2\/2 条/);
+    const sent = prompts[1].at(-2)!.tool_calls![0];
+    assert.deepEqual(JSON.parse(sent.function.arguments), { ...symbol, thesis: '投资逻辑' });
+    assert.equal(repo.findWatchItem(symbol.code, symbol.market, symbol.type)?.aiSummary, aiSummary);
+    const stored = repo.listRunMessages(run.id);
+    const original = JSON.parse(stored.find(m => m.role === 'assistant')!.toolCalls!)[0];
+    assert.equal(JSON.parse(original.function.arguments).aiSummary, aiSummary);
+    assert.equal(prompts[1].at(-1)!.content, stored.find(m => m.role === 'tool')!.content);
+  } finally {
+    globalThis.fetch = fetch;
+    clearHttpCache();
+    closeAndRemove(repo, dir);
+    await fake.stop();
+  }
+});
+
+test('研究缓存路由仅在兼容网关显式启用；同阶段稳定，聊天隔离且不暴露用户目标', async () => {
+  const keys: unknown[] = [];
+  const fake = await startFakeLlm(({ body }, res) => {
+    keys.push(body.prompt_cache_key);
+    writeTextTurn(res, '完成');
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  const old = process.env.AIA_PROMPT_CACHE_KEY;
+  try {
+    for (const [mode, kind] of [['auto','watchlist-analysis'], ['1','watchlist-analysis'], ['1','asset-analysis'], ['1','chat'], ['0','watchlist-analysis']] as const) {
+      process.env.AIA_PROMPT_CACHE_KEY = mode;
+      const run = await runAgent(deps, { kind, goal: `private ${keys.length}`, title: '缓存路由' });
+      assert.equal(run.status, 'done', run.error ?? '');
+    }
+    assert.deepEqual(keys, [undefined, 'aia-v3:research', 'aia-v3:research', undefined, undefined]);
+  } finally {
+    if (old === undefined) delete process.env.AIA_PROMPT_CACHE_KEY; else process.env.AIA_PROMPT_CACHE_KEY = old;
+    closeAndRemove(repo, dir); await fake.stop();
+  }
+});
+
+test('持仓增量复核：只复用证据与持仓完全一致的已存报告，图表按原值生成，简报仍更新', async () => {
+  const { runAssetAnalysis } = await import('../src/services/analytics.js');
+  const batches: number[] = [];
+  const fake = await startFakeLlm(({ body, requestNo }, res) => {
+    const goal = (body.messages as LlmMessage[])[1].content!;
+    const batch = JSON.parse(goal.split('\n').at(-1)!);
+    batches.push(batch.持仓明细.length);
+    const calls: [string, object][] = batch.持仓明细.map(() => ['save_asset_analysis', { assetId: 'position', summary: `报告${requestNo}` }]);
+    calls.push(['save_dashboard_briefing', { text: `简报${requestNo}` }]);
+    writeCalls(res, requestNo, calls);
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    const now = new Date().toISOString();
+    repo.createAsset({ id: 'position', name: '持仓', code: '600000', market: 'CN', type: 'stock', currency: 'CNY',
+      source: 'manual', note: '', price: 10, priceAt: now, prevClose: 10, dayChangePct: 0, spark: [], createdAt: now });
+    repo.addTransaction({ id: 'tx', assetId: 'position', kind: 'buy', shares: 100, price: 10, fee: 0,
+      tradeDate: '2026-01-01', note: '', source: 'manual', createdAt: now });
+    let price = 10, headline = '公告';
+    const run = async () => {
+      const result = await runAssetAnalysis({ repo, logger: silentLogger, agent: createAgent(deps) }, undefined, {
+        async collectMacro() { return { items: ['指数'], warnings: [] }; },
+        async collectInstrumentData() { return { warnings: [], data: { quote: { market: 'CN', code: '600000', price, updatedAt: new Date().toISOString() },
+          news: [{ title: headline }], series: { latestClose: price }, financials: { currency: 'CNY', periods: ['Q3','Q2','Q1'],
+            statements: { income: { cumulative: ['累计','累计','累计'], lines: { 归母净利润: [40,20,10] } } } } } }; },
+      });
+      assert.equal(result.status, 'done', String(result.error));
+    };
+    await run();
+    const original = repo.getAsset('position')!;
+    assert.match(original.aiSummary, /"categories":\["Q1","Q2","Q3"\].*"data":\[10,20,40\]/);
+    await run();
+    assert.equal(repo.getAsset('position')!.aiSummaryAt, original.aiSummaryAt);
+    assert.match(repo.getKv('dashboard.briefing')!, /简报2/);
+    price = 12; await run();
+    headline = '业绩预警'; await run();
+    repo.updateAsset('position', { note: '限制买入' }); await run();
+    assert.deepEqual(batches, [1, 0, 1, 1, 1]);
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+test('标的批次：预算耗尽不再发零缓存收尾，不把文字或失败写入当成回执', async () => {
+  for (const mode of ['steps','turns','failed','claim','no_action'] as const) {
+    const budgets: number[] = [];
+    const fake = await startFakeLlm(({ requestNo, body }, res) => {
+      budgets.push(Number(body.max_tokens));
+      if (mode === 'steps') return writeCalls(res, requestNo, Array.from({ length: 58 }, (_,i) => ['get_budget', { i }]));
+      if (mode === 'turns') return writeCalls(res, requestNo, [['get_budget', {}]]);
+      if (mode === 'claim') return writeTextTurn(res, '已完成退役。');
+      if (mode === 'failed' && requestNo === 1) return writeCalls(res, requestNo, [
+        ['retire_watch_item', { code:'600123', market:'CN', type:'stock', reason:'测试失败回执，不在池内' }],
+      ]);
+      return writeTextTurn(res, 'NO_ACTION 暂无需要调整的项目，财报后复核。');
+    });
+    const { repo, dir, deps } = tempRepo(fake.baseUrl);
+    try {
+      repo.saveSettings({ watchlistCandidateLimit: 0, llm: { maxTokens: 16384 } });
+      const run = await runAgent(deps, { kind:'watchlist-analysis', title:'复核', target:'watchlist:1', goal:'测试',
+        maxTurns:mode === 'turns' ? 1 : 7 });
+      assert.equal(run.status, mode === 'no_action' ? 'done' : 'error', mode);
+      assert.ok(budgets.every(n => n === 6144));
+      if (mode === 'steps' || mode === 'turns') {
+        assert.match(run.error!, /budget_exhausted/);
+        assert.equal(fake.requests(), 1);
+        if (mode === 'steps') assert.match(run.summary, /34 次工具请求/);
+      }
+      if (mode === 'failed' || mode === 'claim') assert.match(run.error!, /partial/);
+      if (mode === 'no_action') assert.match(run.summary, /^NO_ACTION/);
+    } finally { await fake.stop(); closeAndRemove(repo,dir); }
+  }
+});
+
+for (const complexDecision of [true, false]) test(`模拟决策超限仅扩一次，截断工具不能执行（复杂=${complexDecision}）`, async () => {
+  const budgets: number[] = [];
+  const fake = await startFakeLlm(({requestNo, body}, res) => {
+    budgets.push(Number(body.max_tokens));
+    if (requestNo > 1) return writeTextTurn(res, 'NO_ACTION 等待新证据。');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { tool_calls: [{ id: 'lost', type: 'function',
+      function: {name:'create_advice', arguments:'{}'} }] }, finish_reason: 'length' }] }));
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    repo.saveSettings({ llm: { maxTokens: 16384 } });
+    const run = await runAgent(deps, {kind:'advice',target:'advice:0',complexDecision,goal:'测试',title:'决策'});
+    assert.equal(run.status,'done',String(run.error));
+    assert.deepEqual(budgets, complexDecision ? [8192,12288] : [4096,8192]);
+    assert.ok(!run.steps.some(s => s.toolName === 'create_advice'));
+    assert.equal(readBook(repo,'balanced').orders.length,0);
+  } finally { await fake.stop(); closeAndRemove(repo,dir); }
+});
+
+test('组合决策无订单时必须明确等待；预算用尽且无草稿不再调用工具外收尾', async () => {
+  const fake = await startFakeLlm(({requestNo}, res) => {
+    if (requestNo === 1) return writeCalls(res, requestNo, [['get_budget', {}]]);
+    return writeTextTurn(res, '已经提交订单。');
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    const args = {kind:'advice' as const,target:'advice:0',goal:'测试',title:'决策',maxTurns:1};
+    assert.match((await runAgent(deps,args)).error!,/budget_exhausted/);
+    assert.equal(fake.requests(),1);
+    assert.match((await runAgent(deps,args)).error!,/partial/);
+    assert.equal(readBook(repo,'balanced').orders.length,0);
+  } finally { await fake.stop(); closeAndRemove(repo,dir); }
 });

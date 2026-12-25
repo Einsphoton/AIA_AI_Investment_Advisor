@@ -69,6 +69,7 @@ export function AgentActivityDock() {
   const label = title || stream.title || 'AI 推理过程';
   const totals = summarizeMetrics(stream.metricsEvents);
   const latest = stream.metrics;
+  const { cache } = totals;
   const elapsed = running && startedAt !== null ? now - startedAt : null;
   const entitySummary = summarizeEntities(stream.entities).join(' · ');
 
@@ -119,9 +120,7 @@ export function AgentActivityDock() {
       </header>
 
       <div className="agent-dock-meta tiny mute">
-        {/* 结束后不能再写「第 4 轮推理」（读起来像还在跑），改成总轮次。 */}
-        {latest && <span>{running ? `第 ${latest.turn} 轮推理` : `共 ${latest.turn} 轮推理`}</span>}
-        <span>{totals.requests} 次 LLM 请求</span>
+        <span>已完成 {totals.requests} 次 LLM 请求</span>
         {elapsed !== null ? (
           <span>已运行 {fmtMilliseconds(elapsed)}</span>
         ) : (
@@ -157,9 +156,12 @@ export function AgentActivityDock() {
           <div className="agent-metric-value mono">{fmtCacheHitRate(totals.cacheHitRate)}</div>
           <div className="agent-metric-sub">
             {totals.measuredCacheInputTokens > 0
-              ? `命中 ${fmtTokens(totals.cachedTokens)} / ${fmtTokens(totals.measuredCacheInputTokens)}`
+              ? `未命中 ${fmtTokens(cache.misses)} / ${fmtTokens(totals.measuredCacheInputTokens)}`
               : '暂无缓存数据'}
           </div>
+          {cache.misses !== null && <div className="agent-metric-sub">
+            各批首轮 {fmtCacheHitRate(cache.first)} · 后续 {fmtCacheHitRate(cache.later)}
+          </div>}
         </div>
       </div>
 

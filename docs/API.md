@@ -20,10 +20,12 @@
 ### SSE 事件序列（所有 AI 接口一致）
 
 ```
-run-started  → ( step | progress | text | metrics | tool-call | tool-result | entity | budget )*  →  run-finished  →  done
+( pipeline-progress* → run-started → ( step | progress | text | metrics | tool-call | tool-result | entity | budget )* → run-finished )+ → done
 ```
 
-任何阶段都可能插入 `error`；客户端必须容忍未知事件类型。
+任何阶段都可能插入 `error`；客户端必须容忍未知事件类型。拒绝启动或预取异常可能直接以错误收尾。
+
+`pipeline-progress` 中 `stage` 从 1 开始，`stages` 为本次选中的阶段数，`label` 标识当前阶段或批次。分批阶段用 `processed` / `items` 表示当前批之前已处理的项数和总项数，未分批或预取时均为 0。阶段等权，不代表剩余耗时。`progress` 仅为本批轮次与轮次上限，不是完成率。仅收到整条流的 `done` 且运行成功才显示满格；断流、中断和失败不能沿用前一批的成功状态。
 
 > `metrics` 事件携带**单次逻辑 LLM 请求**的推理指标（`InferenceMetrics`）。首个流式 token 到达时发
 > `phase='first-token'`，收到完整响应后发 `phase='done'`。收尾与草稿确认也计入。
@@ -513,6 +515,8 @@ audit_log / pending_writes / kv`，返回逐表删除行数（`ClearDataResult`�
 2. `neutral` / `avoid` 的 `suggestedShares` 必须为 `0`；
 3. `avoid` 不允许出现在 `winProbability ≥ 0.6` 且 `expectedReturn > 0` 的标的上 —— 若因资金约束放弃，判 `neutral` 并写明缺口；若确实看空，把胜率/预期收益调到与结论同向；
 4. `verdictReason` 必填（8–80 字，超长也拒绝）。
+
+自动研究只选日期可核实的招股中或待申购标的，优先临近截止项。`subscribe` 还要求处于市场当地申购日期范围且未登记（`ipo_window`）。开启预算强制约束时，提交审批前及实际写入事务内按同市场剩余额度核对申购本金，扣除其他建议、审批、申购和担保预占（`budget_exceeded`）。已过期或已登记的原申购建议在实时列表及详情视图返回 `verdict=null`、`suggestedShares=0`，正文标为历史研究；不改旧记录、备份或人工登记。
 
 **建议必须给出胜率与预期收益**（`winProbability` / `expectedReturn`，两者都是 `save_ipo_analysis` 的必填参数，
 缺失或 `advice` 正文里读不到这两个数会被驳回 `bad_request`）：

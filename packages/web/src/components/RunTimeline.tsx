@@ -4,32 +4,37 @@
  * any future inline timeline). The dock header (title, status, buttons) lives in
  * `AgentActivityDock`, so this component stays layout-agnostic.
  */
-import type { AgentStreamApi } from '../api/hooks';
+import type { AgentStreamState } from '../api/hooks';
 import { ProgressBar } from './ui';
 import { Markdown } from './markdown/Markdown';
 
 /** 一次运行的终态。进度条必须按它收尾，不能一直停在「第 4/20 轮推理」。 */
 export type RunTimelineState = 'running' | 'done' | 'error' | 'stopped';
 
-export function runTimelineState(stream: AgentStreamApi): RunTimelineState {
+export function runTimelineState(stream: AgentStreamState): RunTimelineState {
   if (stream.running) return 'running';
   if (stream.finished?.status === 'error' || stream.error) return 'error';
   return stream.finished ? 'done' : 'stopped';
 }
 
-/**
- * 进度区文案。
- *
- * 服务端每进入一轮推理就推一条 `progress`（`第 N/M 轮推理`）。**收敛式结束**
- * （例如第 4 轮就得出结论）时最后一条就是 `4/20`，照搬会让「已完成」的运行
- * 看起来还在跑到 20 轮；用户正是看到这里对不上。所以按终态改写：
- *   · 运行中 → 服务端原文 + N/M
- *   · 已完成 → 满条 + 「共 N 轮推理」
- *   · 失败 / 中断 → 停在出错那一轮并换色
- */
+/** Equal stage weights, subdivided by actual batch boundaries, never by a turn cap. */
 export function runProgressView(
-  stream: AgentStreamApi,
+  stream: AgentStreamState,
 ): { label: string; meta: string; value: number; tone: 'default' | 'ok' | 'error' | 'muted' } | null {
+  const plan = stream.pipeline;
+  if (plan && plan.stages > 0) {
+    const state = runTimelineState(stream);
+    if (state === 'done') return { label: '分析完成', meta: `共 ${plan.stages} 个阶段`, value: plan.stages, tone: 'ok' };
+    const fraction = plan.items > 0 ? plan.processed / plan.items : 0;
+    const status = state === 'error' ? '已失败 · ' : state === 'stopped' ? '已中断 · ' : '';
+    const turn = stream.progress && !stream.finished ? ` · 本批第 ${stream.progress.done} 轮` : '';
+    return {
+      label: `${status}${plan.label}${turn}`,
+      meta: `阶段 ${plan.stage}/${plan.stages}`,
+      value: plan.stage - 1 + fraction,
+      tone: state === 'error' ? 'error' : state === 'stopped' ? 'muted' : 'default',
+    };
+  }
   const total = stream.progress?.total ?? 0;
   const done = stream.progress?.done ?? 0;
   if (total <= 0) return null;
@@ -45,7 +50,7 @@ export function runProgressView(
   }
 }
 
-export function RunTimeline(props: { stream: AgentStreamApi; maxTextHeight?: number }) {
+export function RunTimeline(props: { stream: AgentStreamState; maxTextHeight?: number }) {
   const { stream } = props;
   const state = runTimelineState(stream);
   const progress = runProgressView(stream);
@@ -61,7 +66,10 @@ export function RunTimeline(props: { stream: AgentStreamApi; maxTextHeight?: num
             <span className={`run-progress-label ${state}`}>{progress.label}</span>
             <span className="mono">{progress.meta}</span>
           </div>
-          <ProgressBar value={progress.value} max={stream.progress?.total ?? 0} tone={progress.tone} />
+          {/* Without an overall plan the turn limit is not a completion estimate. */}
+          {(stream.pipeline || state === 'done') && (
+            <ProgressBar value={progress.value} max={stream.pipeline?.stages ?? stream.progress?.total} tone={progress.tone} />
+          )}
         </div>
       )}
 

@@ -30,6 +30,9 @@ export interface ToolDescriptor {
 export interface AgentRunRequest {
   /** Server-side stage entry timestamp, before data retrieval and prompt assembly. */
   preparationStartedAt?: number;
+  /** Read projection only. Never populate the execution quote map with these. */
+  researchQuotes?: ReadonlyMap<string, import('@aia/shared').Quote>;
+  complexDecision?: boolean;
   kind: AgentRunKind;
   /** Short human title, e.g. "AI 资产分析". */
   title: string;

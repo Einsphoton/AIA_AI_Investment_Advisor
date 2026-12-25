@@ -24,6 +24,7 @@
 import type { AgentRun, AgentRunKind } from '@aia/shared';
 
 import type { Repo } from '../types/repo.js';
+import { TOKEN_STOP } from './pipeline-usage.js';
 import type { PipelineStepFlags } from './schedule.js';
 
 /** 一次失败最多自动续跑几次（第 1/2/3 次）。 */
@@ -130,6 +131,7 @@ export function markAutoResumed(
  * 与 `agent/runtime.ts`（resume 无轨迹）。改文案时这里必须同步 —— 有单测覆盖。
  */
 const FATAL_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
+  { pattern: new RegExp(TOKEN_STOP), reason: '本次用量保护已停止推理，不自动续跑' },
   { pattern: /上下文超预算|context_length_exceeded|HTTP (400|413|422)\b/, reason: '请求格式或上下文超限，原样重试无效' },
   { pattern: /投资性格已变更|模型输出不完整|模拟订单均未通过校验|模拟账本读取失败|模拟计划与最终结论冲突/, reason: '需要调整输入或检查模拟账户' },
   { pattern: /工具连续两轮没有新结果/, reason: '重复工具调用无进展，需检查后再继续' },

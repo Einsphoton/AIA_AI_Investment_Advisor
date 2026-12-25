@@ -81,6 +81,8 @@ export interface ChatRequest {
   maxTokens?: number;
   /** A research stream can use up to twice the timeout while producing tokens. */
   allowActiveStream?: boolean;
+  /** Opaque, non-personal routing hint for providers supporting prompt caching. */
+  cacheKey?: string;
   /** Called for every streamed content delta. */
   onDelta?: (delta: string) => void;
   /**
@@ -89,6 +91,8 @@ export interface ChatRequest {
    * (`phase: 'done'`, usage + speed final) on a completed response.
    */
   onMetrics?: (metrics: LlmRequestMetrics) => void;
+  /** Return a stop reason to decline this HTTP attempt, including retries. */
+  reserveAttempt?: () => string | undefined;
   /** One record per logical call, including calls that end in error. */
   onRequestComplete?: (observation: LlmRequestObservation) => void;
   signal?: AbortSignal;
@@ -358,6 +362,7 @@ export function createLlmClient(
   interface HttpScope {
     readonly signal: AbortSignal;
     httpAttempts: number;
+    reserveAttempt?: ChatRequest['reserveAttempt'];
     /** True when the *caller* aborted (as opposed to our own timeout). */
     externalAborted(): boolean;
     timeout(): 'request' | 'idle' | 'total' | null;
@@ -458,6 +463,8 @@ export function createLlmClient(
   async function sendHttp(payload: Record<string, unknown>, stream: boolean, scope: HttpScope): Promise<Response> {
     let lastError: unknown = null;
     for (let attempt = 0; attempt <= LLM_MAX_RETRIES; attempt += 1) {
+      const stop = scope.reserveAttempt?.();
+      if (stop) throw new LlmError(stop, 'LLM_PIPELINE_BUDGET');
       try {
         scope.httpAttempts += 1;
         const response = await fetch(`${config.baseUrl}/chat/completions`, {
@@ -619,6 +626,7 @@ export function createLlmClient(
 
     // One deadline for all transport retries, format negotiation and empty responses.
     const scope = createHttpScope(request.signal, request.allowActiveStream);
+    scope.reserveAttempt = request.reserveAttempt;
     const exchange = async (): Promise<ChatResult> => {
       const attempt = async (plain: boolean, messages: LlmMessage[]): Promise<ChatResult> => {
         tracker.resetUsage();
@@ -628,6 +636,10 @@ export function createLlmClient(
           temperature: request.temperature ?? config.temperature,
           max_tokens: request.maxTokens ?? config.maxTokens,
         };
+        if (request.cacheKey && (process.env.AIA_PROMPT_CACHE_KEY === '1' ||
+            (process.env.AIA_PROMPT_CACHE_KEY !== '0' && /^https:\/\/api\.openai\.com(?:\/|$)/i.test(config.baseUrl)))) {
+          payload.prompt_cache_key = request.cacheKey;
+        }
         if (request.tools && request.tools.length > 0) {
           payload.tools = request.tools;
           payload.tool_choice = 'auto';

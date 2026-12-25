@@ -50,7 +50,7 @@ import { splitHighlightValue } from '../src/components/FinancialsPanel';
 import { markerPointData, markerTooltipBlock, markersOnDate, seriesTooltipFormatter } from '../src/components/charts/tradeMarkers';
 import { markersFromTransactions } from '../src/components/InstrumentDetailSections';
 import { RunTimeline, runProgressView, runTimelineState } from '../src/components/RunTimeline';
-import type { AgentStreamApi } from '../src/api/hooks';
+import { closeStream, type AgentStreamApi } from '../src/api/hooks';
 import { FinancialsView, formatFinancialValue, parseHighlight, statementRows } from '../src/components/FinancialsPanel';
 import { buildComparison } from '../src/pages/FinancialCompare';
 import { AiAdviceCell } from '../src/pages/Assets';
@@ -450,6 +450,9 @@ test('推理指标聚合：无数据与越界值都退化为「—」而不是�
   assert.equal(mixed.promptTokens, 200);
   assert.equal(mixed.measuredCacheInputTokens, 100);
   assert.equal(mixed.cacheHitRate, 0);
+  assert.deepEqual(summarizeMetrics([unreported, { ...request, phase: 'first-token' }, request,
+    { ...request, promptTokens: 300, cachedTokens: 200 }, { ...request, turn: 2, cachedTokens: 90 }]).cache,
+    { first: .5, later: .9, misses: 210 });
   assert.equal(fmtCacheHitRate(noCache.cacheHitRate), '—');
   assert.equal(fmtCacheHitRate(2), '100.0%', '命中率上限 100%');
   assert.equal(fmtMilliseconds(null), '—');
@@ -1469,6 +1472,7 @@ function streamState(over: Partial<AgentStreamApi>): AgentStreamApi {
     steps: [],
     text: '',
     progress: null,
+    pipeline: null,
     entities: [],
     toolEvents: [],
     budget: null,
@@ -1482,6 +1486,27 @@ function streamState(over: Partial<AgentStreamApi>): AgentStreamApi {
     ...over,
   };
 }
+
+test('阶段进度不随轮次清零；最后一批、断流和失败不能提前跑满', () => {
+  const batch = (stage: number, processed: number, turn: number) => streamState({
+    pipeline: { type: 'pipeline-progress', stage, stages: 2, label: '分批分析', processed, items: 4 },
+    running: true, progress: { done: turn, total: 10, label: '轮次' },
+  });
+  const states = [batch(1, 0, 10), batch(1, 2, 1), batch(2, 0, 1), batch(2, 2, 10)];
+  assert.deepEqual(states.map(state => runProgressView(state)?.value), [0, .5, 1, 1.5]);
+  const between = { ...states[3], finished: { status: 'done' as const, summary: '' } };
+  const stopped = closeStream(between);
+  assert.equal(runTimelineState(stopped), 'stopped');
+  const failed = { ...between, running: false, error: '上游故障' };
+  for (const state of [...states, between, stopped, failed]) {
+    assert.doesNotMatch(renderToString(<RunTimeline stream={state} />), /width:100%/);
+  }
+  assert.match(renderToString(<RunTimeline stream={failed} />), /progress-error/);
+  assert.match(renderToString(<RunTimeline stream={stopped} />), /progress-muted/);
+  const done = closeStream({ ...between, running: false });
+  assert.match(renderToString(<RunTimeline stream={done} />), /width:100%/);
+  assert.equal(runProgressView(done)?.meta, '共 2 个阶段');
+});
 
 test('推理进度：完成后不再显示「第 4/20 轮推理」，进度条满格转成功色', () => {
   const progress = { done: 4, total: 20, label: '第 4/20 轮推理' };
@@ -1506,22 +1531,18 @@ test('推理进度：完成后不再显示「第 4/20 轮推理」，进度条�
   const failed = streamState({ progress, error: '上游 502', finished: { status: 'error', summary: '上游 502' } });
   assert.equal(runTimelineState(failed), 'error');
   assert.deepEqual(runProgressView(failed), { label: '已失败', meta: '第 4/20 轮中断', value: 4, tone: 'error' });
-  assert.ok(/progress progress-error/.test(renderToString(<RunTimeline stream={failed} />)), '失败要用红色进度条');
+  assert.doesNotMatch(renderToString(<RunTimeline stream={failed} />), /width:100%/);
 
   const stopped = streamState({ progress });
   assert.equal(runTimelineState(stopped), 'stopped');
   assert.deepEqual(runProgressView(stopped), { label: '已中断', meta: '第 4/20 轮', value: 4, tone: 'muted' });
-  assert.ok(/progress progress-muted/.test(renderToString(<RunTimeline stream={stopped} />)), '中断要用灰色进度条');
+  assert.doesNotMatch(renderToString(<RunTimeline stream={stopped} />), /width:100%/);
 
   // 没有进度事件时不能凭空造一条。
   assert.equal(runProgressView(streamState({ running: true })), null);
 
-  // 右下角面板的元信息同理：结束后是「共 N 轮推理」；状态徽标也必须复用同一套终态。
   const dock = readSource('components', 'AgentActivityDock.tsx');
-  assert.ok(
-    /running \? `第 \$\{latest\.turn\} 轮推理` : `共 \$\{latest\.turn\} 轮推理`/.test(dock),
-    '面板元信息在结束后必须改成总轮次',
-  );
+  assert.ok(!dock.includes('共 ${latest.turn} 轮推理'), '末批轮数不是全程轮数');
   assert.ok(/runTimelineState\(stream\)/.test(dock), '状态徽标必须复用 runTimelineState（中断不能算已完成）');
   assert.ok(/stopped: '已中断'/.test(dock), '缺少「已中断」状态文案');
 

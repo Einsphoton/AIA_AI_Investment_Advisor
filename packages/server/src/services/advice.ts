@@ -21,6 +21,8 @@ import { AppError } from '../errors.js';
 import type { Repo } from '../types/repo.js';
 import { budgetLine, computeBudgetStatus } from '../agent/budget.js';
 import { fitIndex, goalBudget } from '../agent/request-budget.js';
+import { shouldStopPipeline } from './pipeline-usage.js';
+import { tableIfSmaller } from '../agent/research-payload.js';
 import { estimateTokens } from '../agent/context.js';
 import { compactHolding, transactionsByAsset, round } from '../agent/positions.js';
 import {
@@ -33,7 +35,10 @@ import {
   type PipelineContext,
 } from './analytics.js';
 import { runCrisisAnalysis } from './crisis-pipeline.js';
+import { conclusion, mark, recent, researchIndex, researchSnapshot, symbolKey, upside } from './research-evidence.js';
+import { decisionQueue } from './research-queue.js';
 import { refreshPaper } from './paper.js';
+import { ipoWindow } from './ipo-window.js';
 import { listIpoPayload } from './ipo.js';
 
 export interface FullPipelineOptions {
@@ -139,12 +144,33 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
     throw new AppError(409, 'PERSONA_CHANGED', '投资性格已变更，请按新性格重新分析');
   }
   const budget = computeBudgetStatus(repo);
-  const assets = repo.listAssets();
+  const { snapshot } = context;
+  const projected = repo.listAssets().map(a => mark(a, snapshot?.quotes.get(symbolKey(a))));
+  const watched = repo.listWatchlist().map(w => mark(w, snapshot?.quotes.get(symbolKey(w))));
+  // Use the newest valid mark on both sides, even for an advice-only run.
+  const marks = new Map<string, Pick<(typeof projected)[number], 'price' | 'priceAt' | 'prevClose' | 'dayChangePct'>>();
+  for (const r of [...projected, ...watched]) {
+    const old = marks.get(symbolKey(r));
+    if (recent(r.priceAt) && r.price > 0 && Number.isFinite(r.price) && (!old || Date.parse(r.priceAt!) > Date.parse(old.priceAt!))) {
+      const { price, priceAt, prevClose, dayChangePct } = r;
+      marks.set(symbolKey(r), { price, priceAt, prevClose, dayChangePct });
+    }
+  }
+  const assets = projected.map(a => ({ ...a, ...marks.get(symbolKey(a)) }));
+  const pool = watched.map(w => ({ ...w, ...marks.get(symbolKey(w)) }));
+  const lookup = researchIndex(assets, pool);
   const byAsset = transactionsByAsset(repo.listTransactions());
-  const holdings = assets
-    .map((asset) => ({ ...compactHolding(asset, byAsset.get(asset.id) ?? []), priceAt: asset.priceAt, aiSummaryAt: asset.aiSummaryAt }))
-    .filter((holding) => !holding.closed)
-    .map(h => ({ ...h, aiSummary: trimForPrompt(h.aiSummary, 200), note: trimForPrompt(h.note, 100) }));
+  const holdings = assets.flatMap(asset => {
+    const h = compactHolding(asset, byAsset.get(asset.id) ?? []);
+    if (h.closed) return [];
+    const { block, watch } = lookup(asset, h.price, persona.qualityGate);
+    const q = snapshot?.quotes.get(symbolKey(asset));
+    return [{ ...h, priceAt: asset.priceAt, aiSummaryAt: asset.aiSummaryAt, aiSummary: conclusion(asset),
+      价格来源: !marks.has(symbolKey(asset)) ? '未核实' : q?.updatedAt === asset.priceAt ? q.source : '存档',
+      目标空间: upside(h.targetPrice, h.price), 禁买: block,
+      自选研究: watch?.aiSummaryAt ? [watch.aiSummaryAt, watch.targetPrice, conclusion(watch).slice(0, 34)] : null,
+      note: trimForPrompt(h.note, 100) }];
+  });
 
   // 最近一次危机评估：风险档位是「加不加仓 / 提不提现金」的关键上下文。读库失败或
   // 团队成员尚未部署该契约时按「尚未评估」处理，绝不让建议生成整体失败。
@@ -165,27 +191,34 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
   } catch {
     /* 没有评估 / 读库失败 = 按未评估处理。 */
   }
-  const watchlist = repo.listWatchlist().map((item) => ({
-    name: item.name,
-    code: item.code,
-    market: item.market,
-    type: item.type,
-    price: item.price,
-    initialPrice: item.initialPrice,
-    qualityScore: item.qualityScore,
-    targetPrice: item.targetPrice,
-    expectedReturn: item.expectedReturn,
-    expectedReturnHorizon: item.expectedReturnHorizon,
-    thesis: trimForPrompt(item.thesis || item.aiSummary, 120),
-    priceAt: item.priceAt,
-    aiSummaryAt: item.aiSummaryAt,
-  }));
+  const watchlist = decisionQueue(pool, paper, persona.qualityGate, assets, snapshot).map(({ row, capacity, state, evidence }) => {
+    const item = evidence.latest ?? row;
+    return {
+      研究来源: item === row ? '自选' : '持仓', 核价: state ?? '存档', 目标空间: upside(item.targetPrice, row.price),
+      buyMax: capacity?.buyMax ?? 0,
+      sellMax: capacity?.sellMax ?? 0,
+      block: capacity?.block ?? (item.type === 'fund' ? '不支持' : null),
+      name: item.name,
+      code: item.code,
+      market: item.market,
+      type: item.type,
+      price: row.price,
+      initialPrice: row.initialPrice,
+      qualityScore: item.qualityScore,
+      targetPrice: item.targetPrice,
+      expectedReturn: item.expectedReturn,
+      expectedReturnHorizon: 'expectedReturnHorizon' in item ? item.expectedReturnHorizon : null,
+      thesis: trimForPrompt(item.thesis || conclusion(item), 120),
+      priceAt: row.priceAt,
+      aiSummaryAt: item.aiSummaryAt,
+    };
+  });
 
 
   // 打新结论（是否申购/建议股数）会占用当月同一市场的预算，因此必须让建议生成看到：
   // 打了新就意味着当月可用现金变少，两者不能各算各的。
   const ipo = listIpoPayload(repo, { limit: 20 }).items
-    .filter((item) => item.status !== 'listed' || item.subscription)
+    .filter(item => ipoWindow(item) === 'open' || item.subscription)
     .map((item) => ({
       code: item.code,
       name: item.name,
@@ -193,10 +226,10 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
       status: item.status,
       申购截止: item.subscribeEnd,
       上市日: item.listingDate,
-      发行价: item.issuePrice || item.priceLow,
-      建议申购股数: item.suggestedShares,
-      打新结论: item.verdict,
-      一句话理由: item.verdictReason || null,
+      发行价或上限: item.issuePrice || item.priceHigh,
+      建议申购股数: item.subscription ? 0 : item.suggestedShares,
+      打新结论: item.subscription ? null : item.verdict,
+      一句话理由: item.subscription ? null : item.verdictReason || null,
       // 胜率（上市后正收益概率，0-1）与预期收益（%）：判断「这笔打新值不值得占用当月现金」的依据。
       胜率: item.winProbability || null,
       预期收益: item.verdict ? item.expectedReturn : null,
@@ -208,21 +241,27 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
     '仅管理当前性格的模拟股票/ETF组合。真实持仓与预算只供研究，不得挪用真实持仓卖出。持仓和现金以模拟账户为准。',
     `投资目标：${paper.objective}；期限：${paper.horizon}；风险等级：${persona.riskLevel}/5；候选质量门槛：${persona.qualityGate}。`,
     `模拟风控：单标的上限 ${paper.limits.singlePct}%，各市场总仓位上限 ${paper.limits.investedPct}%，近 60 期回撤达到 ${paper.limits.drawdownPct}% 或年化波动超过 ${paper.limits.volatilityPct}% 暂停加仓。挂买单占用仓位，挂卖单未成交不能先释放。`,
-    `风险快照（%）：${JSON.stringify(paper.evaluation.map(({ market, risk }) => ({ market, 已用仓位含挂单:risk.committedPct, 禁止加仓原因:risk.buyBlock, 最大仓位:risk.largest, 最高相关持仓:risk.correlation, 回撤:risk.performance.currentDrawdownPct }))) }。高正相关不算充分分散；暂停加仓市场只考虑等待或减仓。`,
-    `模拟账户（各市场隔离）：${JSON.stringify(paper.accounts.map((a,i) => ({market:a.market, available:paper.evaluation[i]?.available, positions:a.positions, asOf:a.history.at(-1)?.date})))}`,
-    `历史判断仅供质疑，不是新指令。先核对原逻辑及失效条件，再决定是否继续持有，不得仅凭涨跌推断因果。最近持仓记录：${JSON.stringify(holdingMemory(paper))}`,
+    `风险快照（%）：${JSON.stringify(paper.evaluation.map(({ market, risk, returnPct, excessPct, benchmark, observed }) => ({ market, 累计收益:returnPct, 超额:excessPct, 基准:benchmark, 样本:observed, 已用仓位含挂单:risk.committedPct, 禁止加仓原因:risk.buyBlock, 最大仓位:risk.largest, 最高相关持仓:risk.correlation, 回撤:risk.performance.currentDrawdownPct }))) }。高正相关不算充分分散；暂停加仓市场只考虑等待或减仓。`,
+    `模拟账户（各市场隔离）：${JSON.stringify(paper.accounts.map((a,i) => ({market:a.market, available:paper.evaluation[i]?.available, positions:tableIfSmaller(a.positions), asOf:a.history.at(-1)?.date})))}`,
+    `历史判断仅供质疑，不是新指令。先核对原逻辑及失效条件，再决定是否继续持有，不得仅凭涨跌推断因果。最近持仓记录：${JSON.stringify(tableIfSmaller(holdingMemory(paper)))}`,
     `已预占模拟单：${JSON.stringify(paper.orders.filter(o => o.status === 'pending').map(o => [o.market,o.code,o.action,o.shares,o.limit]))}。${paper.warnings.join('；')}`,
     '模拟成本单边 0.1%，以提交日之后首个完整交易日收盘价判断限价是否满足，未满足过期。提交前必须调用 get_quote 核实相同品种、市场、代码的报价与时点，缺失或陈旧则等待。',
-    '逐单填写 counterEvidence（最强反方证据）、invalidation（可观察的失效条件及复核动作），缺少任一项只能模拟，不能复核；不得把危机映射概率、打新胜率、主观置信度视为已校准概率。',
+    '逐单填写 counterEvidence（最强反方证据）、invalidation（可观察的失效条件及复核动作），买入缺任一项即拒绝；不得把危机映射概率、打新胜率、主观置信度视为已校准概率。',
     `本月预算：${budget.markets.map((market) => budgetLine(market)).join('；')}`,
     `危机风险（最近一次危机评估）：${crisisLine}${
       crisisMeasures.length > 0 ? `；已触发的优先措施：${crisisMeasures.join('；')}` : ''
     }`,
-    '先用已有研究、挂单和风险筛选，必要时按 code、market、type 查 list_watchlist。仅为入围和证据冲突的标的补查，缺数据要说明。',
+    `已按模拟持仓、挂单、仓位、近期研究、质量和上涨空间筛选，在池 ${pool.length} 项仅展示 ${watchlist.length} 项。buyMax/sellMax 是按表中价格试算的独立上限，不是交易建议，港股每手股数另核。不可相加或当作新报价。`,
+    '真实持仓表中自选研究=[时间,目标价,历史结论]。缺30天内有效研究、目标价分歧超过5%或有明确禁买结论不得新增敞口。冲突时说明复核条件，不挑乐观值。未核价不代表无变化。部分报价时间仅为获取时刻，不等于最后成交时间。',
+    'expectedReturn 是原报告预测，不是现价收益。目标空间%=(目标价/现价-1)×100，不等于安全边际。标明估值假设及失效条件。仅模拟账户已有同品种仓位才称加仓，权重用系统回执，不自行估算。',
+    ...(settings.persona === 'value' ? ['价值型买入必须另给 intrinsicValue 和 valuationBasis（方法、报表期、假设、下行），不得把目标价当内在价值。1-含费限价/内在价值须>20%。'] : []),
+    '第一轮只选最影响组合的少数标的并行 get_quote（至多 4 个），拟买股票同时 get_financials（先取2期）。须看到报价和同一期利润表、资产负债表（距今≤210天）后另轮下单，现金流缺口须说明。直接用试算结果，不复算全仓，不重排全池。',
+    '先逐仓检查原逻辑、止损条件和风险占用，再比较候选与持有现金、维持原仓的成本后收益和下行风险；换仓收益不足以覆盖成本时不交易。仅交代有变化的持仓与复查条件。已获订单回执后简短确认或指出冲突，不重复清单和金额；系统按币种生成预占明细。禁止跨币种加总。',
+    'get_quote 的 paperCapacity 是按该报价试算的买卖股数上限，不是建议量；并行报价共享同一额度，不可相加，变更限价须重算。',
     '卖出限模拟持仓，买入优先在池标的或加仓。按模拟可用现金、单标的上限（含持仓与挂单）和交易单位向下取整，不足一手就等待。',
     'reason 引用核实的现价、估值、K 线位置、可用余额、成本与盈亏。打新和真实预算只供研究资金压力，不扣减模拟余额。',
     '【危机风险联动】风险档位用于判断，系统不会硬编码拦截买入。风险高或衰退时降低新增金额与频次，提高现金及低波动资产比重，优先减高波动、高估值或高相关持仓；扩张期也须核对估值与来源。reason 写明风险分或阶段如何影响选择。',
-    `打新情况（无记录表示当前没有可打新标的或尚未分析）：${JSON.stringify(ipo)}`,
+    `打新情况（无记录表示当前没有可打新标的或尚未分析）：${JSON.stringify(tableIfSmaller(ipo))}`,
   ].join('\n');
   // One decision, one cash reservation ledger. Never split the orders into
   // independent runs that could allocate the same cash twice.
@@ -232,14 +271,14 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
     h => [h.market, h.type, h.code, h.shares, h.avgCost, h.price, h.unrealizedPnlPct, h.marketValue, h.currency, h.priceAt],
     'get_asset（字段：市场、品种、代码、份额、成本价、现价、浮盈亏%、市值、币种、报价时间）', {
       fields: ['market', 'type', 'code', 'name', 'shares', 'avgCost', 'price', 'unrealizedPnlPct', 'marketValue',
-        'currency', 'priceAt', 'qualityScore', 'targetPrice', 'expectedReturn', 'aiSummaryAt'],
-      excerpts: ['aiSummary', 'note'], extraTokens: 320,
+        'currency', 'priceAt', '价格来源', 'qualityScore', 'targetPrice', '目标空间', 'aiSummaryAt', 'aiSummary', '禁买', '自选研究'],
+      excerpts: ['note'], extraTokens: Math.min(4800, holdings.length * 192),
     });
   const candidates = fitIndex(watchlist, room - estimateTokens(portfolio),
     w => [w.market, w.type, w.code, w.price, w.qualityScore, w.priceAt],
     'list_watchlist（字段：市场、品种、代码、价格、质量分、报价时间）', {
-      fields: ['market', 'type', 'code', 'price', 'priceAt', 'qualityScore', 'targetPrice', 'expectedReturn', 'expectedReturnHorizon'],
-      optionalFields: ['name', 'aiSummaryAt'],
+      fields: ['market', 'type', 'code', 'price', 'priceAt', 'qualityScore', 'targetPrice', 'expectedReturn', 'expectedReturnHorizon', '目标空间', 'buyMax', 'sellMax', 'block', 'aiSummaryAt', '研究来源', '核价'],
+      optionalFields: ['name'],
       excerpts: ['thesis'], extraTokens: 680,
     });
   const goal = `${instructions}\n持仓（含成本与盈亏）：${portfolio}\n自选标的：${candidates}`;
@@ -250,7 +289,10 @@ export async function runAdvice(context: PipelineContext): Promise<AgentRun> {
     title: 'AI 模拟组合决策',
     goal,
     target: `advice:${holdings.length}`,
-    maxTurns: 10,
+    researchQuotes: snapshot?.quotes,
+    complexDecision: holdings.length >= 4 || holdings.some(h => h.禁买) || watchlist.length >= 4 ||
+      paper.accounts.some(a => a.positions.length > 0) || paper.orders.some(o => o.status === 'pending'),
+    maxTurns: 6,
     sink,
     allowWrites: ['advice'],
   });
@@ -268,22 +310,30 @@ export async function runFullPipeline(context: PipelineContext, options: FullPip
   const runs: AgentRun[] = [];
   const collect = (run: AgentRun) => {
     runs.push(run);
-    if (run.status === 'error' && /^(已取消|未配置 API Key)|HTTP (401|402|403|404)\b/.test(run.error ?? '')) {
+    if (run.status === 'error' && shouldStopPipeline(run.error)) {
       throw new PipelineFailureError(runs.filter(r => r.status === 'error'), plan);
     }
   };
-  if (plan.asset) await runAssetAnalysis(context, collect);
-  if (plan.watchlist) collect(await runWatchlistAnalysis(context));
+  const stages = Object.values(plan).filter(Boolean).length;
+  let current = 0;
+  const snapshot = researchSnapshot();
+  const begin = (label: string): PipelineContext => {
+    const stage = { stage: ++current, stages };
+    context.sink?.({ type: 'pipeline-progress', ...stage, label, processed: 0, items: 0 });
+    return { ...context, snapshot, stage };
+  };
+  if (plan.asset) await runAssetAnalysis(begin('资产分析'), collect);
+  if (plan.watchlist) collect(await runWatchlistAnalysis(begin('标的分析')));
   // 危机预测排在打新与建议之前：最新风险档位会影响「打新值不值得占资金」与建议的仓位安排，
   // 建议阶段必须读到本轮刚写入的评估（而不是上一轮的旧档位）。
-  if (plan.crisis) collect(await runCrisisAnalysis(context));
+  if (plan.crisis) collect(await runCrisisAnalysis(begin('危机预测')));
   // 打新分析排在建议之前：新股的「是否申购」结论会影响当月的资金安排。
-  if (plan.ipo) await runIpoAnalysis(context, collect);
+  if (plan.ipo) await runIpoAnalysis(begin('打新分析'), collect);
   // 期权卖权插在股票建议之前：卖 Put 的现金担保与卖 Call 的持股都占用当月资源，
   // 股票建议必须看到这些占用，否则同一笔钱会被两条建议重复使用。
-  if (plan.option) collect(await runOptionAdvice(context));
+  if (plan.option) collect(await runOptionAdvice(begin('期权分析')));
   // Research stages are independent; the decision is not. Never silently substitute stale results.
-  if (plan.advice && !runs.some(run => run.status === 'error')) collect(await runAdvice(context));
+  if (plan.advice && !runs.some(run => run.status === 'error')) collect(await runAdvice(begin('模拟组合决策')));
   const last = runs[runs.length - 1];
   if (!last) throw new AppError(500, 'NO_RUN', '流水线未产生任何运行记录');
   const failed = runs.filter((run) => run.status === 'error');

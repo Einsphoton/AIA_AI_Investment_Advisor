@@ -346,7 +346,8 @@ export const SCHEMA_STATEMENTS: string[] = [
      completion_tokens INTEGER NOT NULL DEFAULT 0,
      started_at TEXT NOT NULL,
      finished_at TEXT,
-     cache_session_id TEXT
+     cache_session_id TEXT,
+     pipeline_id TEXT
    )`,
 
   `CREATE TABLE IF NOT EXISTS agent_inference_requests (
@@ -511,6 +512,7 @@ export function migrateSchema(db: DatabaseSync): void {
   // 否则续跑一个工具循环会在第一轮就 400。
   ensureColumn(db, 'agent_run_messages', 'reasoning_content', 'TEXT');
   ensureColumn(db, 'agent_runs', 'cache_session_id', 'TEXT');
+  ensureColumn(db, 'agent_runs', 'pipeline_id', 'TEXT');
   // 定时任务数组（2026-10）：旧库只有单任务的 schedule_* 列，读取时迁移到这一列。
   ensureColumn(db, 'settings', 'schedules', "TEXT NOT NULL DEFAULT '[]'");
   // 打新结论的「胜率 + 预期收益」（2026-10 补）：只有 AI 分析会写，老库给 0 = 未评估。

@@ -530,3 +530,18 @@ test('流水线小幅超限优先摘录旧网页，保留完整财报和最新�
   assert.match(result.messages[messages.indexOf(web)].content!, /已压缩.*<\/UNTRUSTED_WEB_CONTENT>>$/);
   assert.deepEqual(result.messages.slice(messages.indexOf(financials)), messages.slice(messages.indexOf(financials)));
 });
+
+
+test('流水线：整组省略腾出空间时恢复更早的完整证据与缓存前缀', () => {
+  const messages = pipelineConversation(SYSTEM, 4, 900);
+  messages[4].reasoning_content = '分析'.repeat(1000);
+  const result = compactContext(messages, {
+    budgetTokens: countMessagesTokens(messages) - 1200, outputReserveTokens: 0, fitRecentTools: true,
+  });
+  assert.equal(result.overflowTokens, 0);
+  assert.equal(result.droppedTurns, 1);
+  assert.equal(result.shrunkenToolResults, 0);
+  assert.deepEqual(result.messages.slice(0, 4), messages.slice(0, 4));
+  assert.deepEqual(result.messages.slice(-4), messages.slice(-4));
+  assertNoOrphanTools(result.messages);
+});

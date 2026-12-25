@@ -20,6 +20,7 @@ export interface MetricsTotals {
   measuredCacheInputTokens: number;
   /** cachedTokens / measuredCacheInputTokens (0..1); null while unknown. */
   cacheHitRate: number | null;
+  cache: { first: number | null; later: number | null; misses: number | null };
   /** Speed of the most recent request, tokens/s; null while unknown. */
   tokensPerSecond: number | null;
   /** Best / worst TTFT seen in this stream, ms. */
@@ -39,6 +40,7 @@ export const EMPTY_TOTALS: MetricsTotals = {
   cachedTokens: 0,
   measuredCacheInputTokens: 0,
   cacheHitRate: null,
+  cache: { first: null, later: null, misses: null },
   tokensPerSecond: null,
   bestTtftMs: null,
   worstTtftMs: null,
@@ -58,6 +60,7 @@ export function summarizeMetrics(events: InferenceMetrics[]): MetricsTotals {
   let completionTokens = 0;
   let cachedTokens = 0;
   let measuredCacheInputTokens = 0;
+  let firstInput = 0, firstHits = 0;
   let requests = 0;
   let tokensPerSecond: number | null = null;
   let bestTtftMs: number | null = null;
@@ -74,7 +77,11 @@ export function summarizeMetrics(events: InferenceMetrics[]): MetricsTotals {
     requests += 1;
     promptTokens += event.promptTokens;
     completionTokens += event.completionTokens;
-    if (event.cacheReported !== false) {
+    if (event.cacheReported !== false && event.promptTokens > 0) {
+      if (event.turn === 1) {
+        firstInput += event.promptTokens;
+        firstHits += event.cachedTokens;
+      }
       cachedTokens += event.cachedTokens;
       measuredCacheInputTokens += event.promptTokens;
     }
@@ -83,6 +90,7 @@ export function summarizeMetrics(events: InferenceMetrics[]): MetricsTotals {
     }
     if (typeof event.latencyMs === 'number' && Number.isFinite(event.latencyMs)) lastLatencyMs = event.latencyMs;
   }
+  const rate = (hits: number, input: number) => input > 0 ? Math.min(1, hits / input) : null;
   return {
     requests,
     promptTokens,
@@ -90,7 +98,12 @@ export function summarizeMetrics(events: InferenceMetrics[]): MetricsTotals {
     totalTokens: promptTokens + completionTokens,
     cachedTokens,
     measuredCacheInputTokens,
-    cacheHitRate: measuredCacheInputTokens > 0 ? Math.min(1, cachedTokens / measuredCacheInputTokens) : null,
+    cacheHitRate: rate(cachedTokens, measuredCacheInputTokens),
+    cache: {
+      first: rate(firstHits, firstInput),
+      later: rate(cachedTokens - firstHits, measuredCacheInputTokens - firstInput),
+      misses: measuredCacheInputTokens ? Math.max(0, measuredCacheInputTokens - cachedTokens) : null,
+    },
     tokensPerSecond,
     bestTtftMs,
     worstTtftMs,

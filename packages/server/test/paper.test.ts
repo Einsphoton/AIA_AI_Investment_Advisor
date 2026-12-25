@@ -1,3 +1,4 @@
+import { seedResearch } from './research-fixture.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { executeTool, type ToolContext, setToolInterceptor } from '../src/agent/tools.js';
@@ -16,7 +17,9 @@ const prices = new Map([['stock:600001', new Map([['2026-01-05', 10], ['2026-01-
 test('模拟账户：批量预占、失败整批回滚、投资性格隔离，不写真实流水', () => {
   const repo = createRepo(':memory:'); repo.migrate();
   try {
-    const first = order({ limit: 10 }), second = order({ id: 'two', code: '600002', limit: 40 });
+    const now = new Date().toISOString();
+    seedResearch(repo, '600001', now);
+    const first = order({ limit: 10, financialDate: now.slice(0, 10), quote: { price: 10, source: 'test', asOf: now } }), second = order({ id: 'two', code: '600002', limit: 40 });
     assert.throws(() => commitOrders(repo, 'balanced', [first, second]), /模拟现金不足/);
     assert.equal(readBook(repo, 'balanced').orders.length, 0);
     commitOrders(repo, 'balanced', [first]);
@@ -78,7 +81,8 @@ test('复核门槛：观察期、正收益和超额、当日新单、时效与�
     const book = readBook(repo, 'shortterm');
     const cn = book.accounts[0]!;
     const now = new Date('2026-02-03T03:00Z');
-    const candidate = order({ submitted: '2026-02-03', limit: 8 });
+    seedResearch(repo, '600001', now.toISOString());
+    const candidate = order({ submitted: '2026-02-03', limit: 8, financialDate:'2025-12-31', quote: { price: 8, source: 'test', asOf: now.toISOString() } });
     assert.equal(reserve(book, candidate), null);
     cn.history = Array.from({length: 21}, (_, i) => ({ date: new Date(Date.UTC(2026,0,13+i)).toISOString().slice(0,10), equity: 5000 + i*10, benchmark: 100 }));
     repo.setKv('paper.v1.shortterm', JSON.stringify(book));
@@ -108,12 +112,16 @@ test('模型不能自报报价；通过报价校验后仅暂存，提交不产�
       turnoverRate: 0, marketCap: 0, floatMarketCap: 0, pe: 0, peTtm: 0, pb: 0, roe: 0, revenue: 0, industry: '',
       source: 'eastmoney', updatedAt: new Date().toISOString() };
     const args = JSON.stringify({ code: quote.code, market: 'CN', type: 'stock', action: 'buy', targetShares: 100,
-      targetPrice: 30, reason: '测试报价依据', paperQuote: quote });
+      targetPrice: 30, reason: '测试报价依据', financialDate:quote.updatedAt.slice(0,10), paperFinancialDate:quote.updatedAt.slice(0,10), counterEvidence: '需求下滑', invalidation: '复查下季收入', paperQuote: quote });
     const submit = () => executeTool('create_advice', args, ctx);
     assert.match((await submit()).content, /quote_required/);
     quotes.set('CN:stock:600001', { ...quote, updatedAt: '2001-01-01' });
     assert.match((await submit()).content, /quote_required/);
     quotes.set('CN:stock:600001', quote);
+    assert.match((await submit()).content, /research_block/);
+    seedResearch(repo,quote.code,quote.updatedAt);
+    assert.match((await submit()).content, /get_financials/);
+    ctx.financialDates = new Map([['CN:stock:600001', quote.updatedAt.slice(0, 10)]]);
     assert.equal((await submit()).ok, true);
     assert.equal(paper.orders[0]?.quote?.price, 29);
     assert.equal(readBook(repo, 'balanced').orders.length, 0);

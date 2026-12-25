@@ -350,6 +350,7 @@ test('复核退役标的时保留原逻辑、退役依据、价格时点和连�
       repo.updateWatchItem(row.id, { thesis: `历史逻辑${i}，` + '现金流'.repeat(60) });
     }
     const agent = stubAgent();
+    holdPosition(repo, '600003');
     const run = agent.run;
     let goal = '';
     agent.run = request => {
@@ -361,6 +362,7 @@ test('复核退役标的时保留原逻辑、退役依据、价格时点和连�
     assert.equal(table.明细.length, 8);
     for (const row of table.明细) {
       const field = (key: string) => row[table.字段.indexOf(key)];
+      assert.equal(field('held'), field('code') === '600003');
       assert.equal(field('retiredReason'), '估值与趋势双弱');
       assert.equal(field('retireStreak'), 1);
       assert.equal(field('status'), 'retired');
@@ -368,4 +370,64 @@ test('复核退役标的时保留原逻辑、退役依据、价格时点和连�
       assert.ok(field('thesis').startsWith(`历史逻辑${Number(field('code')) - 600000}，`));
     }
   } finally { closeAndRemove(repo, dir); }
+});
+
+test('核价窗口为持仓和模拟敞口保留位置，其余轮换，不会只刷新最近新增的 20 只', async () => {
+  const { refreshQueue } = await import('../src/services/analytics.js');
+  const rows = Array.from({ length: 109 }, (_, i) => ({ id: `watch-${i}`, held: i < 5 }));
+  let cursor = '';
+  const seen = new Set<string>();
+  for (let i = 0; i < 7; i++) {
+    const page = refreshQueue(rows.reverse(), row => row.held, cursor);
+    assert.equal(new Set(page.items).size, 20);
+    assert.equal(page.items.filter(row => row.held).length, 5);
+    for (const row of page.items) seen.add(row.id);
+    cursor = page.next!;
+  }
+  assert.equal(seen.size, 109);
+});
+
+test('112 项筛查：每次最多 12 项，常驻告警不会饿死轮换项；持仓异动优先', async () => {
+  const { reviewQueue, symbolKey } = await import('../src/services/research-queue.js');
+  const { repo, dir } = tempRepo();
+  try {
+    const rows = Array.from({length:112}, (_, i) => seedWatchItem(repo, { code: String(600000+i) }));
+    for (const row of rows.slice(0,25)) row.dayChangePct = -6;
+    rows[111].targetPrice = 9;
+    const exposed = new Set([symbolKey(rows[111])]);
+    let cursor = '';
+    const seen = new Set<string>();
+    for (let i=0;i<28;i++) {
+      const page = reviewQueue(rows, exposed, cursor);
+      assert.equal(page.items.length,12);
+      assert.equal(page.items[0].trigger, '达到目标价');
+      assert.ok(page.deferredAlerts > 0);
+      for (const item of page.items) seen.add(item.row.id);
+      cursor = page.next!;
+    }
+    assert.equal(seen.size,112);
+  } finally { closeAndRemove(repo,dir); }
+});
+
+test('决策队列按共用账本预筛，保留模拟持仓，不把挂单、低分和不足一手当新机会', async () => {
+  const { decisionQueue } = await import('../src/services/research-queue.js');
+  const { report, marketDay } = await import('../src/services/paper.js');
+  const { repo, dir } = tempRepo();
+  try {
+    const rows = Array.from({length:12}, (_,i) => ({ ...seedWatchItem(repo,{code:String(600000+i)}),
+      aiSummaryAt:new Date().toISOString(), thesis: '研究依据', targetPrice:15, expectedReturn:10, qualityScore:90-i }));
+    rows[1].price = 100000;
+    rows[2].qualityScore = 20;
+    rows[11].qualityScore = 1;
+    const today = marketDay('CN');
+    const book = report({persona:'balanced',accounts:[{market:'CN',cash:99000,initial:100000,
+      history:[{date:today,equity:100000,benchmark:100}],positions:[{type:'stock',code:rows[11].code,shares:100,price:10}]}],
+      orders:[{market:'CN',code:rows[0].code,action:'buy',limit:10,shares:100,type:'stock',id:'a',name:'测试',
+        status:'pending',submitted:today,runId:'test',reason:'测试',quote:{price:10,source:'test',asOf:today}}]});
+    const queue = decisionQueue(rows, book,65);
+    assert.deepEqual(queue.map(v=>v.row.code),['600011','600003','600004']);
+    assert.equal(queue[0].capacity!.sellMax,100);
+    assert.ok(queue[1].capacity!.buyMax > 0);
+    assert.equal(book.orders.length,1);
+  } finally { closeAndRemove(repo,dir); }
 });
