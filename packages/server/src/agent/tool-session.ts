@@ -21,6 +21,7 @@ export function toolSession(io: RunIO, context: ToolContext, plan: ResearchPlan,
   const { emit, request, runId, addStep, finishStep } = io;
   const research = request.kind !== 'chat' && request.kind !== 'custom';
   const catalog = new Set(allTools.map(t => t.function.name));
+  let lastDecisionTurn = 0;
   let failedOrders = 0;
   let deferredOrders = 0;
   const deferredCalls = new Set<string>();
@@ -132,6 +133,9 @@ export function toolSession(io: RunIO, context: ToolContext, plan: ResearchPlan,
       });
       finishStep(toolStep, outcome.ok ? 'done' : 'error', outcome.summary, outcome.content);
 
+      // Only an executed decision tool (including an explicit rejection) gives
+      // the model a new receipt to interpret. Skips and replays do not.
+      if (PAPER_DECISION_TOOLS.has(name)) lastDecisionTurn = turns;
       const deferred = !outcome.ok && outcome.content.includes('"error":"pending_approval"');
       plan.screen?.observe(name, parsedArgs, outcome.content, outcome.ok, deferred);
       if (deferred) deferredCalls.add(dedupeKey);
@@ -181,5 +185,6 @@ export function toolSession(io: RunIO, context: ToolContext, plan: ResearchPlan,
     if (steering && !request.signal?.aborted) append({ role: 'user', content: steering });
     return progressed;
   }
-  return { execute, stats: () => ({ failedOrders, deferredOrders, skippedCalls: skippedCalls + (plan.screen?.deniedReads() ?? 0), successfulWrites }) };
+  return { execute, stats: () => ({ lastDecisionTurn, failedOrders, deferredOrders,
+    skippedCalls: skippedCalls + (plan.screen?.deniedReads() ?? 0), successfulWrites }) };
 }

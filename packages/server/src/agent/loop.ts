@@ -42,6 +42,11 @@ const WRAP_UP_INSTRUCTION = [
   '还有数据缺口就写「数据缺失：…」与原因，不要编造数字，也不要重复此前的分析过程或调用任何工具。',
 ].join('\n');
 const PAPER_DRAFT_CONFIRMATION = 'CONFIRM_DRAFTS';
+const PAPER_WAIT_INSTRUCTION = [
+  '【模拟决策复核】本轮没有订单草稿或待审批订单。不能再调用工具，不得声称已下单。',
+  '仅当已有回执支持等待时，以 NO_ACTION（无合适机会）或 INSUFFICIENT_DATA（证据不足）开头，说明具体理由与复评条件。',
+  '若仍需下单或修正订单才能完成决策，直接说明未完成的原因，不要使用上述标记。',
+].join('\n');
 interface RunSettings {
   persona: typeof DEFAULT_PERSONA;
   reportStyle: typeof DEFAULT_REPORT_STYLE;
@@ -211,10 +216,27 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
       if (receipts) finalText = receipts;
       else if (runError) finalText = '本轮没有标的变更回执。';
     }
-    if (managedDecision && !runError && (tools.stats().skippedCalls || (!converged && (stalled || !draftOrders().length)))) {
-      runError = stalled ? '模拟决策未完成 [partial]：连续两轮没有新结果。'
-        : '模拟决策未完成 [budget_exhausted]：预算耗尽或有工具未执行。';
-      finalText = '未向模拟账户提交订单。';
+    let reviewWait = false;
+    if (managedDecision && !runError) {
+      const { skippedCalls, deferredOrders, lastDecisionTurn } = tools.stats();
+      if (skippedCalls) {
+        runError = `模拟决策未完成 [budget_exhausted]：有 ${skippedCalls} 次工具调用因限额或权限未执行，请检查运行轨迹。`;
+      } else if (stalled) {
+        runError = '模拟决策未完成 [partial]：连续两轮没有新结果。';
+      } else if (!converged && !draftOrders().length) {
+        if (deferredOrders) {
+          runError = `模拟决策未完成 [partial]：${deferredOrders} 条模拟单待人工审批，请先核对审批记录。`;
+        } else if (exit.stop === 'steps' || remainingSteps() <= 0) {
+          runError = `模拟决策未完成 [budget_exhausted]：已达到 ${AGENT_MAX_STEPS} 步上限。`;
+        } else if (exit.stop === 'turns' && lastDecisionTurn === maxTurns) {
+          // The last receipt arrived after the model's final opportunity to
+          // interpret it. A tool-free reply can justify waiting, never a trade.
+          reviewWait = true;
+        } else {
+          runError = `模拟决策未完成 [budget_exhausted]：已达 ${maxTurns} 轮推理上限，最后一轮没有新的核价、财报或订单回执。`;
+        }
+      }
+      if (runError) finalText = '未向模拟账户提交订单。';
     }
     if (!runError && !finalText) {
       const orders = paperDecision && !stalled && !tools.stats().skippedCalls ? draftOrders() : [];
@@ -223,11 +245,20 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
         '【确认模拟草稿】不能再调用工具、修改或新增订单。以下清单是本轮通过服务器校验的全部模拟草稿；同时检查是否存在尚未解决的计划冲突。',
         `只有同意按原样提交清单中的全部草稿时，才回复完整一行 ${PAPER_DRAFT_CONFIRMATION}，不要附加正文、Markdown 或其他内容。否则直接说明不能提交的原因。`,
         JSON.stringify(orders.map(({ market, type, code, action, shares, limit, reason }) => ({ market, type, code, action, shares, limit, reason }))),
-      ].join('\n') : WRAP_UP_INSTRUCTION });
-      const result = await model.finish(confirmDrafts);
+      ].join('\n') : reviewWait ? PAPER_WAIT_INSTRUCTION : WRAP_UP_INSTRUCTION });
+      const result = await model.finish(confirmDrafts ? 'confirm' : reviewWait ? 'wait' : 'wrap-up');
       const text = result?.content.trim() ?? '';
       if (text) memory.append({ role: 'assistant', content: text });
-      if (!confirmDrafts) finalText = text;
+      if (reviewWait) {
+        if (result?.toolCalls.length || !/^(NO_ACTION|INSUFFICIENT_DATA)\b[：:，。\s-]+.*[\p{L}\p{N}]/su.test(text)) {
+          runError = `模拟决策未完成 [partial]：已达 ${maxTurns} 轮推理上限，未明确说明等待或数据不足的理由。`;
+          finalText = '未向模拟账户提交订单。';
+        } else {
+          converged = true;
+          finalText = text;
+          io.emit({ type: 'text', runId, delta: text });
+        }
+      } else if (!confirmDrafts) finalText = text;
       else if (result?.toolCalls.length || text !== PAPER_DRAFT_CONFIRMATION) {
         runError = '模型未明确确认模拟草稿，草稿未提交';
         finalText = text === PAPER_DRAFT_CONFIRMATION ? '' : text;

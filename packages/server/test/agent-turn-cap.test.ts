@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { AGENT_MAX_TURNS, CRISIS_THRESHOLDS, LLM_MAX_RETRIES, type AgentEvent } from '@aia/shared';
+import { AGENT_MAX_TOOL_CALLS_PER_TURN, AGENT_MAX_TURNS, CRISIS_THRESHOLDS, LLM_MAX_RETRIES, type AgentEvent } from '@aia/shared';
 
 import { createRepo } from '../src/db/repo.js';
 import { runAgent } from '../src/agent/loop.js';
@@ -29,7 +29,7 @@ import { createAgent } from '../src/agent/runtime.js';
 import { countMessagesTokens } from '../src/agent/context.js';
 import { createLlmClient, type LlmMessage, type LlmToolSchema } from '../src/agent/llm.js';
 import { clearHttpCache } from '../src/datasources/http.js';
-import { runFullPipeline } from '../src/services/advice.js';
+import { runAdvice, runFullPipeline } from '../src/services/advice.js';
 import { CRISIS_SNAPSHOT_KV_KEY } from '../src/services/crisis.js';
 import { refreshIpoOffers } from '../src/services/ipo.js';
 import { readBook } from '../src/services/paper.js';
@@ -1047,7 +1047,7 @@ for (const complexDecision of [true, false]) test(`模拟决策超限仅扩一�
   } finally { await fake.stop(); closeAndRemove(repo,dir); }
 });
 
-test('组合决策无订单时必须明确等待；预算用尽且无草稿不再调用工具外收尾', async () => {
+test('组合决策无订单时必须明确等待；只有预算查询、没有决策回执时不追加收尾', async () => {
   const fake = await startFakeLlm(({requestNo}, res) => {
     if (requestNo === 1) return writeCalls(res, requestNo, [['get_budget', {}]]);
     return writeTextTurn(res, '已经提交订单。');
@@ -1060,4 +1060,50 @@ test('组合决策无订单时必须明确等待；预算用尽且无草稿不�
     assert.match((await runAgent(deps,args)).error!,/partial/);
     assert.equal(readBook(repo,'balanced').orders.length,0);
   } finally { await fake.stop(); closeAndRemove(repo,dir); }
+});
+
+test('模拟决策第六轮仍在取证：仅追加一次无工具的等待判断，不捏造订单', async () => {
+  const prompts: Record<string, unknown>[] = [];
+  const fake = await startFakeLlm(({ requestNo, body }, res) => {
+    prompts.push(body);
+    if (requestNo <= 6) return writeCalls(res, requestNo, [['get_financials', { market: 'CN', type: 'etf', code: `51000${requestNo}` }]]);
+    writeTextTurn(res, 'INSUFFICIENT_DATA 未核实有效报价，待重新核价后复评。');
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    const run = await runAdvice({ repo, agent: createAgent(deps), logger: silentLogger });
+    assert.equal(run.status, 'done', String(run.error));
+    assert.equal(run.turns, 6);
+    assert.equal(fake.requests(), 7);
+    assert.match((prompts[5].messages as LlmMessage[]).at(-1)!.content!, /最后一轮/);
+    assert.equal(prompts[6].tools, undefined);
+    assert.match((prompts[6].messages as LlmMessage[]).at(-1)!.content!, /NO_ACTION.*INSUFFICIENT_DATA/);
+    assert.match(run.summary, /^INSUFFICIENT_DATA/);
+    assert.doesNotMatch(run.summary, /未完全收敛/);
+    assert.equal(readBook(repo, 'balanced').orders.length, 0);
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
+for (const mode of ['wait', 'claim', 'empty', 'tool', 'skipped']) test(`模拟决策退单收尾：${mode}`, async () => {
+  const fake = await startFakeLlm(({ requestNo }, res) => {
+    if (requestNo === 1) return writeCalls(res, requestNo, [['get_budget', {}]]);
+    if (requestNo === 2) {
+      const count = mode === 'skipped' ? AGENT_MAX_TOOL_CALLS_PER_TURN + 1 : 1;
+      return writeCalls(res, requestNo, Array.from({ length: count }, () => ['create_advice', {}]));
+    }
+    if (mode === 'tool') return writeCalls(res, requestNo, [['create_advice', {}]]);
+    writeTextTurn(res, mode === 'claim' ? '已经提交订单。' : mode === 'empty' ? 'NO_ACTION' : 'NO_ACTION 订单校验失败，核实后复评。');
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    const run = await runAgent(deps, { kind: 'advice', target: 'advice:0', goal: '测试', title: '决策', maxTurns: 2 });
+    assert.equal(fake.requests(), mode === 'skipped' ? 2 : 3);
+    if (mode === 'skipped') assert.match(run.error!, /budget_exhausted.*1 次工具.*未执行/);
+    else if (mode === 'wait') {
+      assert.equal(run.status, 'done', String(run.error));
+      assert.match(run.summary, /^NO_ACTION.*\n风险校验未通过 1 次/);
+    } else assert.match(run.error!, /partial/);
+    if (mode !== 'skipped') assert.equal(run.steps.filter(s => s.toolName === 'create_advice').length, 1);
+    assert.equal(readBook(repo, 'balanced').orders.length, 0);
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
 });

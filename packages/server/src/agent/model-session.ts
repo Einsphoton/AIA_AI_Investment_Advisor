@@ -13,6 +13,7 @@ export function modelSession(io: RunIO, client: LlmClient, plan: ResearchPlan, m
   allTools: LlmToolSchema[], maxTurns: number, window: number, paperDecision: boolean) {
   const { runId, request, addStep, finishStep, emit, deps, repo } = io;
   const { research, reserve } = memory;
+  const decision = paperDecision && request.target?.startsWith('advice:');
   const usage = { turns: 0, promptTokens: 0, completionTokens: 0 };
   let latestText = '', streamedText = '';
   let decisionStarted = false, steered = false;
@@ -70,12 +71,11 @@ export function modelSession(io: RunIO, client: LlmClient, plan: ResearchPlan, m
     finishStep(step, 'done', `已安排第 ${recoveries}/3 次恢复请求，保留此前工具回执。`);
     return true;
   }
-  async function exchange(purpose: InferenceRequestRow['purpose'], turn: number, label: string) {
+  async function exchange(purpose: InferenceRequestRow['purpose'], turn: number, label: string, streamText = true) {
     const terminal = purpose !== 'inference';
     const retry = !terminal && recoveryReasons.has('length');
     // Short tool decisions do not need a full report-sized reserve. Never
     // execute a truncated call; one length recovery gets a larger ceiling.
-    const decision = paperDecision && request.target?.startsWith('advice:');
     const complex = decision && (request.complexDecision ?? (Number(request.target?.slice('advice:'.length)) >= 4));
     const ceiling = decision || plan.screen ? (retry ? (complex ? 12288 : 8192) :
       complex ? 8192 : decision ? 4096 : 6144) : Infinity;
@@ -95,7 +95,7 @@ export function modelSession(io: RunIO, client: LlmClient, plan: ResearchPlan, m
     try {
       const result = await chatWithCooldown({ maxTokens: turnOutput, allowActiveStream: research,
         messages: frame.messages, tools: !terminal && allTools.length ? allTools : undefined, signal: request.signal,
-        onDelta: purpose === 'confirm' ? undefined : delta => {
+        onDelta: !streamText ? undefined : delta => {
           streamedText += delta;
           emit({ type: 'text', runId, delta });
         },
@@ -143,6 +143,9 @@ export function modelSession(io: RunIO, client: LlmClient, plan: ResearchPlan, m
       decisionStarted = true;
       memory.append({ role: 'user', content: '【模拟决策收尾】从现在起仅允许 get_quote 和 create_advice，以及股票买入必需的 get_financials，其他工具均会被拒绝。停止扩大研究范围，只为拟下单标的补核报价，暂存通过风控的订单或按回执修正数量；已有草稿勿重复。无合适机会写 NO_ACTION，证据不足写 INSUFFICIENT_DATA。' });
     }
+    if (decision && turns === maxTurns && turns > 1) {
+      memory.append({ role: 'user', content: '【最后一轮】停止取证。只可用已核实的证据调用 create_advice，已有草稿或待审批订单不要重复。无单时直接以 NO_ACTION 或 INSUFFICIENT_DATA 开头，简述理由与复评条件。' });
+    }
     if (!steered && recoveries && !recoveryInstruction && plan.singleWrite()) {
       memory.append({ role: 'user', content: '本批已发生推理恢复，其余报告每轮仅写回一份，优先保证完整性。' });
       steered = true;
@@ -150,5 +153,7 @@ export function modelSession(io: RunIO, client: LlmClient, plan: ResearchPlan, m
     return exchange('inference', turns, `LLM 推理（第 ${turns} 轮）`);
   }
   return { infer, usage, partial: () => streamedText.trim() || latestText, decision: () => decisionStarted,
-    finish: (confirm: boolean) => exchange(confirm ? 'confirm' : 'wrap-up', usage.turns + 1, confirm ? '确认模拟草稿' : '收尾作答') };
+    // Only publish decision confirmations after the loop validates them.
+    finish: (mode: 'confirm' | 'wait' | 'wrap-up') => exchange(mode === 'confirm' ? 'confirm' : 'wrap-up', usage.turns + 1,
+      mode === 'confirm' ? '确认模拟草稿' : mode === 'wait' ? '复核模拟等待理由' : '收尾作答', mode === 'wrap-up') };
 }
