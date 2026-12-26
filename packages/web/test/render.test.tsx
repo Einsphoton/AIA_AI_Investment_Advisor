@@ -1502,6 +1502,7 @@ test('阶段进度不随轮次清零；最后一批、断流和失败不能提�
     assert.doesNotMatch(renderToString(<RunTimeline stream={state} />), /width:100%/);
   }
   assert.match(renderToString(<RunTimeline stream={failed} />), /progress-error/);
+  assert.equal(runProgressView(failed)?.label, '分析失败', '流水线失败时不能把最后运行的阶段标成失败');
   assert.match(renderToString(<RunTimeline stream={stopped} />), /progress-muted/);
   const done = closeStream({ ...between, running: false });
   assert.match(renderToString(<RunTimeline stream={done} />), /width:100%/);

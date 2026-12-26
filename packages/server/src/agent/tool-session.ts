@@ -35,7 +35,7 @@ export function toolSession(io: RunIO, context: ToolContext, plan: ResearchPlan,
   /** Keys currently executing, so two identical calls in one batch cannot both run. */
   const reservedKeys = new Set<string>();
 
-  async function execute(calls: LlmToolCall[], turns: number, visible: LlmMessage[], decisionTurn: boolean) {
+  async function execute(calls: LlmToolCall[], turns: number, visible: LlmMessage[], decisionTurn: boolean, onlyTool?: string) {
     // Writes may only cite receipts that were visible before this model turn.
     const decisionContext = context.paper ? { ...context, quotes: new Map(context.quotes),
       financialDates: new Map(context.financialDates) } : context;
@@ -44,6 +44,9 @@ export function toolSession(io: RunIO, context: ToolContext, plan: ResearchPlan,
     const visibleResults = new Map(visible.filter(m => m.role === 'tool').map(m => [m.tool_call_id, m.content]));
     const runCall = async (call: LlmToolCall) => {
       const name = call.function.name;
+      if (onlyTool && name !== onlyTool) {
+        return { call, content: `[未执行] 本轮只允许调用 ${onlyTool}。` };
+      }
       if (decisionTurn && (!PAPER_DECISION_TOOLS.has(name) || !catalog.has(name))) {
         if (riskOfTool(name) === 'write') skippedCalls += 1;
         return { call, content: '[未执行] 已进入模拟决策收尾，仅可核实报价、财报或暂存模拟单。' };
@@ -160,6 +163,7 @@ export function toolSession(io: RunIO, context: ToolContext, plan: ResearchPlan,
           reads.set(dedupeKey, { id: call.id, turn: turns, count: 1, content: outcome.content });
         }
       } else {
+        plan.reject(name, outcome);
         // A failed call is not a reusable result: release the reservation so a
         // later retry with the same arguments is really executed.
         if (dedupeEligible) reservedKeys.delete(dedupeKey);

@@ -26,10 +26,9 @@ export function runProgressView(
     const state = runTimelineState(stream);
     if (state === 'done') return { label: '分析完成', meta: `共 ${plan.stages} 个阶段`, value: plan.stages, tone: 'ok' };
     const fraction = plan.items > 0 ? plan.processed / plan.items : 0;
-    const status = state === 'error' ? '已失败 · ' : state === 'stopped' ? '已中断 · ' : '';
     const turn = stream.progress && !stream.finished ? ` · 本批第 ${stream.progress.done} 轮` : '';
     return {
-      label: `${status}${plan.label}${turn}`,
+      label: state === 'error' ? '分析失败' : `${state === 'stopped' ? '已中断 · ' : ''}${plan.label}${turn}`,
       meta: `阶段 ${plan.stage}/${plan.stages}`,
       value: plan.stage - 1 + fraction,
       tone: state === 'error' ? 'error' : state === 'stopped' ? 'muted' : 'default',

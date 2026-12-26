@@ -6,6 +6,9 @@ import type { LlmMessage } from './llm.js';
 import type { AllowWrite, ToolExecution } from './tools.js';
 import { truncate } from './run-io.js';
 
+export const BRIEFING_TOOL = 'save_dashboard_briefing';
+export const BRIEFING_INSTRUCTION = '持仓分析已有回执。根据全组合概览、前批摘要及本批结果，只调用 save_dashboard_briefing 提交组合简报。缺失的数据请明确标注。';
+
 export type ResearchPlan = ReturnType<typeof researchPlan>;
 export function researchPlan(request: AgentRunRequest, allowWrites: Set<AllowWrite>, messages: LlmMessage[], screen?: ReturnType<typeof discovery>) {
   // Rebuild the checklist from the immutable batch payload and original receipts
@@ -83,9 +86,13 @@ export function researchPlan(request: AgentRunRequest, allowWrites: Set<AllowWri
     }
   }
   let reminded = false;
+  let briefingReminded = false;
+  let briefingError: ToolExecution | undefined;
 
   const needsBriefing = trackedBatch && allowWrites.has('briefing');
   const crisis = request.kind === 'crisis-analysis';
+  const briefingPending = () => needsBriefing && !pendingItems.size && !receipts.has(BRIEFING_TOOL);
+  const briefingBlocked = () => briefingError?.content.includes('"error":"policy_denied"') ?? false;
   function completed() {
     if (screen) return screen.completed();
     if (crisis) return receipts.get('save_crisis_assessment');
@@ -93,13 +100,17 @@ export function researchPlan(request: AgentRunRequest, allowWrites: Set<AllowWri
     return needsBriefing ? receipts.get('save_dashboard_briefing') : [...receipts.values()].join('\n');
   }
   function followUp(text = '') {
+    if (briefingPending()) {
+      if (briefingReminded || briefingBlocked()) return;
+      briefingReminded = true;
+      return BRIEFING_INSTRUCTION;
+    }
     if (reminded) return;
     reminded = true;
     if (pendingItems.size) return `本批仍有 ${pendingItems.size} 项未写回，仅补齐以下 ${idField} 的 ${batchTool}，逐项提交。缺数据请明确标注：${JSON.stringify([...pendingItems])}`;
     if (screen?.needsSearch()) return '本轮尚未主动检索新机会。请先用 web_search、get_news 或 market_search 筛查，不强求新增，来源失败要说明。';
     if (screen?.missing().length) return `以下提交没有成功回执，请按报错修正，不得重复已成功项：${screen.missing().join('、')}`;
     if (screen && !screen.receipts() && !screen.noAction(text)) return '尚无标的写入回执。如确实无需变更，以 NO_ACTION 开头说明依据及复查条件，否则提交必要变更。';
-    if (needsBriefing) return '仅补交 save_dashboard_briefing 组合简报，不再重复持仓报告。';
     if (crisis) return '用现有证据提交 save_crisis_assessment，不能用文字替代评估。';
   }
   function incomplete() {
@@ -110,7 +121,7 @@ export function researchPlan(request: AgentRunRequest, allowWrites: Set<AllowWri
     if (screen?.missing().length) return `标的复核未完成 [partial]：缺少写入回执 ${screen.missing().join('、')}`;
     if (screen?.needsSearch()) return '本轮未执行候选检索，不能将文字总结视为已完成发现。';
     if (crisis && !completed()) return '危机分析未提交评估，不能把文字总结视为已完成';
-    if (needsBriefing && !completed()) return '持仓已写回，但未提交组合简报';
+    if (briefingPending()) return ['持仓已写回，但未提交组合简报', briefingError?.summary].filter(Boolean).join('；');
     return null;
   }
   function guard(name: string, itemId: unknown) {
@@ -138,6 +149,9 @@ export function researchPlan(request: AgentRunRequest, allowWrites: Set<AllowWri
     }
     if (trackedBatch && name === 'save_dashboard_briefing') receipts.set(name, outcome.summary);
     if (request.kind === 'crisis-analysis' && name === 'save_crisis_assessment') receipts.set(name, outcome.summary);
+  }
+  function reject(name: string, outcome: ToolExecution) {
+    if (name === BRIEFING_TOOL) briefingError = outcome;
   }
   function recovery(reason: string) {
     const remaining = [...pendingItems];
@@ -174,6 +188,7 @@ export function researchPlan(request: AgentRunRequest, allowWrites: Set<AllowWri
       return JSON.stringify({ ...args, summary: `${summary.trim()}\n\n${chart}` });
     }
   }
-  return { screen, guard, render, acknowledge, idField, completed, followUp, incomplete, recovery, scoped,
+  return { screen, guard, render, acknowledge, reject, idField, completed, followUp, incomplete, recovery, scoped,
+    briefingPending, briefingBlocked,
     singleWrite: () => trackedBatch && pendingItems.size > 1 };
 }

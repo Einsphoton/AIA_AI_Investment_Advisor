@@ -837,6 +837,52 @@ test('同批多份分析一次推理、各自独立回执，重复和越批写�
   } finally { await fake.stop(); closeAndRemove(repo, dir); }
 });
 
+for (const mode of ['最后一轮写回', '补写持仓后只回复文字']) test(`最后一批补交组合简报：${mode}`, async () => {
+  const prompts: Record<string, unknown>[] = [];
+  const fake = await startFakeLlm(({ requestNo, body }, res) => {
+    prompts.push(body);
+    const assetTurn = mode === '最后一轮写回' ? 1 : 2;
+    if (requestNo === assetTurn) {
+      return writeCalls(res, requestNo, [['save_asset_analysis', { assetId: 'position', summary: '持仓报告' }]]);
+    }
+    if ((body.tools as LlmToolSchema[]).length === 1 && mode === '最后一轮写回') {
+      return writeCalls(res, requestNo, [
+        ['save_asset_analysis', { assetId: 'position', summary: '不应覆盖报告' }],
+        ['save_dashboard_briefing', { text: '已根据本轮持仓回执复核组合风险。' }],
+      ]);
+    }
+    writeTextTurn(res, '分析完成。');
+  });
+  const { repo, dir, deps } = tempRepo(fake.baseUrl);
+  try {
+    const now = new Date().toISOString();
+    repo.createAsset({ id: 'position', name: '持仓', code: '600000', market: 'CN', type: 'stock',
+      currency: 'CNY', source: 'manual', note: '', price: 10, priceAt: now, prevClose: 10,
+      dayChangePct: 0, spark: [], createdAt: now });
+    const goal = '分析\n' + JSON.stringify({ 批次: 4, 持仓明细: [{ 标的信息: { id: 'position' } }],
+      前批摘要: ['组合风险主要来自持仓集中度。'] });
+    const run = await runAgent(deps, { kind: 'asset-analysis', target: 'assets:1', goal, title: '最后一批',
+      maxTurns: mode === '最后一轮写回' ? 1 : 4 });
+    const lastPrompt = prompts.at(-1)!;
+    assert.deepEqual((lastPrompt.tools as LlmToolSchema[]).map(tool => tool.function.name), ['save_dashboard_briefing']);
+    assert.match((lastPrompt.messages as LlmMessage[]).at(-1)!.content!, /只调用 save_dashboard_briefing/);
+    assert.equal(repo.getAsset('position')!.aiSummary, '持仓报告');
+    assert.equal(run.steps.filter(step => step.toolName === 'save_asset_analysis').length, 1);
+    if (mode === '最后一轮写回') {
+      assert.equal(fake.requests(), 2);
+      assert.equal(run.status, 'done', String(run.error));
+      assert.equal(JSON.parse(repo.getKv('dashboard.briefing')!).runId, run.id);
+    } else {
+      assert.equal(fake.requests(), 5, '持仓和简报各提醒一次，之后仅追加一次补交请求');
+      assert.match((prompts[1].messages as LlmMessage[]).at(-1)!.content!, /仍有 1 项未写回/);
+      assert.match((prompts[3].messages as LlmMessage[]).at(-1)!.content!, /只调用 save_dashboard_briefing/);
+      assert.equal(run.status, 'error');
+      assert.match(run.error!, /持仓已写回，但未提交组合简报/);
+      assert.ok(!repo.getKv('dashboard.briefing'));
+    }
+  } finally { await fake.stop(); closeAndRemove(repo, dir); }
+});
+
 test('整次流水线共用预算，按供应商用量结算；拦截不发请求、不自动续跑，新任务不继承旧用量', async () => {
   const { runExclusiveOrThrow } = await import('../src/services/pipeline-lock.js');
   const { classifyRunFailure } = await import('../src/services/auto-retry.js');

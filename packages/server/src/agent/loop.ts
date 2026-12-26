@@ -13,7 +13,7 @@ import type { AllowWrite, ToolContext } from './tools.js';
 import { createRunIO, safeEmit, truncate } from './run-io.js';
 import { drive } from './turn-engine.js';
 import { discovery } from './discovery.js';
-import { researchPlan } from './research-plan.js';
+import { BRIEFING_INSTRUCTION, BRIEFING_TOOL, researchPlan } from './research-plan.js';
 import { toolSession } from './tool-session.js';
 import { modelSession } from './model-session.js';
 import { modelContext } from './model-context.js';
@@ -206,6 +206,21 @@ export async function runAgent(deps: AgentDeps, request: AgentRunRequest): Promi
       // decision gate. A tool-free wrap-up cannot repair missing executions.
       runError = stalled ? '标的复核未完成 [partial]：连续两轮没有新结果。'
         : '标的复核未完成 [budget_exhausted]：轮次或工具额度耗尽，未执行项不计入复核。';
+    }
+    if (!runError && plan.briefingPending() && !plan.briefingBlocked() && remainingSteps() >= 2) {
+      memory.append({ role: 'user', content: BRIEFING_INSTRUCTION });
+      // Interpret the final asset receipts in one focused request. The run
+      // still needs a briefing tool receipt before the pipeline can advance.
+      await drive({ maxTurns: 1, signal: request.signal, append: memory.append,
+        remainingSteps, completed: plan.completed, followUp: () => undefined, infer: model.finishBriefing,
+        execute: (calls) => tools.execute(calls, model.usage.turns + 1, memory.visible(), false, BRIEFING_TOOL),
+      });
+      const receipt = plan.completed();
+      if (receipt !== undefined) {
+        converged = true;
+        stalled = false;
+        finalText = receipt;
+      }
     }
     if (!runError) runError = plan.incomplete();
     if (screen && !isAborted()) {

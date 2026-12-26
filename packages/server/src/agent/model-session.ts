@@ -4,7 +4,7 @@ import type { InferenceRequestRow } from '../types/models.js';
 import { pipelineAllowance } from '../services/pipeline-usage.js';
 import { isIncompleteFinish, LlmError, type LlmClient, type ChatRequest, type LlmToolSchema } from './llm.js';
 import type { RunIO } from './run-io.js';
-import type { ResearchPlan } from './research-plan.js';
+import { BRIEFING_TOOL, type ResearchPlan } from './research-plan.js';
 import type { modelContext } from './model-context.js';
 
 const CANCELLED_MESSAGE = '已取消（用户中断或连接断开）';
@@ -71,7 +71,8 @@ export function modelSession(io: RunIO, client: LlmClient, plan: ResearchPlan, m
     finishStep(step, 'done', `已安排第 ${recoveries}/3 次恢复请求，保留此前工具回执。`);
     return true;
   }
-  async function exchange(purpose: InferenceRequestRow['purpose'], turn: number, label: string, streamText = true) {
+  async function exchange(purpose: InferenceRequestRow['purpose'], turn: number, label: string,
+    streamText = true, terminalTools?: LlmToolSchema[]) {
     const terminal = purpose !== 'inference';
     const retry = !terminal && recoveryReasons.has('length');
     // Short tool decisions do not need a full report-sized reserve. Never
@@ -79,7 +80,8 @@ export function modelSession(io: RunIO, client: LlmClient, plan: ResearchPlan, m
     const complex = decision && (request.complexDecision ?? (Number(request.target?.slice('advice:'.length)) >= 4));
     const ceiling = decision || plan.screen ? (retry ? (complex ? 12288 : 8192) :
       complex ? 8192 : decision ? 4096 : 6144) : Infinity;
-    const frame = memory.prepare(plan, terminal ? '' : recoveryInstruction, retry, terminal, ceiling);
+    const schemas = terminal ? terminalTools : allTools;
+    const frame = memory.prepare(plan, terminal ? '' : recoveryInstruction, retry, terminal, ceiling, terminalTools);
     const turnOutput = frame.output;
     if (frame.compacted) {
       const step = addStep('上下文压缩', '整理已消费的工具证据');
@@ -90,11 +92,13 @@ export function modelSession(io: RunIO, client: LlmClient, plan: ResearchPlan, m
       finishStep(addStep('上下文超预算', message), 'error', message);
       throw new Error(message);
     }
-    const step = addStep(label, `发送 ${frame.messages.length} 条消息，${terminal ? '不调用工具' : decisionStarted ? '收尾仅允许核价和暂存模拟单' : `可用工具 ${allTools.length} 个`}`);
+    const scope = terminalTools ? '仅可提交组合简报' : terminal ? '不调用工具'
+      : decisionStarted ? '收尾仅允许核价和暂存模拟单' : `可用工具 ${allTools.length} 个`;
+    const step = addStep(label, `发送 ${frame.messages.length} 条消息，${scope}`);
     streamedText = '';
     try {
       const result = await chatWithCooldown({ maxTokens: turnOutput, allowActiveStream: research,
-        messages: frame.messages, tools: !terminal && allTools.length ? allTools : undefined, signal: request.signal,
+        messages: frame.messages, tools: schemas?.length ? schemas : undefined, signal: request.signal,
         onDelta: !streamText ? undefined : delta => {
           streamedText += delta;
           emit({ type: 'text', runId, delta });
@@ -153,6 +157,8 @@ export function modelSession(io: RunIO, client: LlmClient, plan: ResearchPlan, m
     return exchange('inference', turns, `LLM 推理（第 ${turns} 轮）`);
   }
   return { infer, usage, partial: () => streamedText.trim() || latestText, decision: () => decisionStarted,
+    finishBriefing: () => exchange('wrap-up', usage.turns + 1, '补交组合简报', false,
+      allTools.filter(tool => tool.function.name === BRIEFING_TOOL)),
     // Only publish decision confirmations after the loop validates them.
     finish: (mode: 'confirm' | 'wait' | 'wrap-up') => exchange(mode === 'confirm' ? 'confirm' : 'wrap-up', usage.turns + 1,
       mode === 'confirm' ? '确认模拟草稿' : mode === 'wait' ? '复核模拟等待理由' : '收尾作答', mode === 'wrap-up') };

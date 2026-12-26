@@ -69,9 +69,10 @@ export function modelContext(kind: AgentRunKind, tools: LlmToolSchema[], window:
     } else live.push(message);
     liveTokens += countMessagesTokens([live[live.length - 1]]);
   }
-  function prepare(plan: ResearchPlan, instruction: string, lengthRetry: boolean, terminal = false, ceiling = Infinity) {
+  function prepare(plan: ResearchPlan, instruction: string, lengthRetry: boolean, terminal = false,
+    ceiling = Infinity, terminalTools?: LlmToolSchema[]) {
     const framed = plan.scoped(live, instruction);
-    const schemas = terminal ? undefined : tools;
+    const schemas = terminal ? terminalTools : tools;
     const scale = research ? price.scale() : 1;
     // The provider already counted this exact prefix. Apply the conservative
     // scale only to the append; do not repeatedly reprice the old transcript
